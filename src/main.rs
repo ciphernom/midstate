@@ -167,7 +167,7 @@ fn default_wallet_path() -> PathBuf {
 }
 
 #[derive(Parser)]
-#[command(name = "midstate")]
+#[command(name = "midstate", version)]
 #[command(about = "A minimal sequential-time cryptocurrency", long_about = None)]
 struct Cli {
     #[command(subcommand)]
@@ -176,6 +176,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Audit cumulative chain work from historical blocks.
+    AuditDepth {
+        /// Directory containing the node database.
+        #[arg(long, default_value = "./data")]
+        data_dir: PathBuf,
+    },
     /// Run a full node: P2P networking, JSON-RPC, and optionally mining.
     /// Wallet commands need a node reachable on --rpc-port, so this is usually
     /// the first thing you start.
@@ -1367,6 +1373,7 @@ async fn main() -> Result<()> {
                 anyhow::bail!("Pool server cannot run in WebAssembly");
             }
         }
+        Command::AuditDepth { data_dir } => audit_depth(data_dir),
         Command::Checkpoints { data_dir, to, out } => write_checkpoints(data_dir, to, out),
         Command::BenchPow { seconds, threads, gpu, gpu_adapter, gpu_walks, with_cpu, interleave } => {
             if interleave {
@@ -6647,6 +6654,141 @@ async fn sync_from_genesis(data_dir: PathBuf, peer_addr: String, port: u16) -> R
     println!("  Coins:       {}", state.coins.len());
     println!("  Commitments: {}", state.commitments.len());
     println!("  Midstate:    {}", hex::encode(state.midstate));
+    Ok(())
+}
+
+fn audit_depth(data_dir: PathBuf) -> Result<()> {
+    use midstate::core::types::{
+        State, Transaction,
+        COMMIT_WEIGHT_ACTIVATION_HEIGHT,
+        COMMIT_WEIGHT_CAP_ACTIVATION_HEIGHT,
+        COMMIT_WEIGHT_CAP_NUM,
+        COMMIT_WEIGHT_CAP_DEN,
+    };
+    use primitive_types::U256;
+
+    let db_path = data_dir.join("db");
+
+    if !db_path.join("state.redb").is_file() {
+        bail!("No existing node database at {}", db_path.display());
+    }
+
+    let storage = midstate::storage::Storage::open(&db_path)
+        .context("Cannot open database; stop the node or use a copy")?;
+
+    let state = storage.load_state()?
+        .context("No stored chain state")?;
+
+    let genesis = State::genesis().0;
+
+    let mut calculated = genesis.depth;
+    let mut uncapped = genesis.depth;
+    let mut pow_only = genesis.depth;
+    let mut capped_blocks = 0u64;
+    let mut previous_hash = genesis.header_hash;
+
+    println!("Auditing {} historical blocks", state.height);
+    println!("Stored depth: {}", state.depth);
+
+    for height in 0..state.height {
+        let batch = storage.load_batch(height)?
+            .with_context(|| format!(
+                "Missing block at height {}. \
+                 A complete archival history is required.",
+                height
+            ))?;
+
+        if batch.prev_header_hash != previous_hash {
+            bail!("Broken header linkage at height {}", height);
+        }
+
+        previous_hash = batch.extension.final_hash;
+
+        let target = U256::from_big_endian(&batch.target);
+
+        if target.is_zero() {
+            bail!("Zero target at height {}", height);
+        }
+
+        let work = U256::MAX / target;
+
+        let work = if work > U256::from(u128::MAX) {
+            u128::MAX
+        } else {
+            let lo = work.low_u64() as u128;
+            let hi = (work >> 64).low_u64() as u128;
+            (hi << 64) | lo
+        };
+
+        let commits = batch.transactions.iter()
+            .filter(|tx| matches!(tx, Transaction::Commit { .. }))
+            .count() as u128;
+
+        let raw_bonus = if height >= COMMIT_WEIGHT_ACTIVATION_HEIGHT {
+            commits * 16_777_216
+        } else {
+            0
+        };
+
+        let bonus = if height >= COMMIT_WEIGHT_CAP_ACTIVATION_HEIGHT {
+            let cap = work.saturating_mul(COMMIT_WEIGHT_CAP_NUM)
+                / COMMIT_WEIGHT_CAP_DEN;
+
+            raw_bonus.min(cap)
+        } else {
+            raw_bonus
+        };
+
+        if bonus < raw_bonus {
+            capped_blocks += 1;
+        }
+
+        calculated = calculated
+            .checked_add(work.saturating_add(bonus))
+            .context("Calculated depth overflow")?;
+
+        uncapped = uncapped
+            .checked_add(work.saturating_add(raw_bonus))
+            .context("Uncapped depth overflow")?;
+
+        pow_only = pow_only
+            .checked_add(work)
+            .context("PoW depth overflow")?;
+
+        if (height + 1) % 10_000 == 0 {
+            println!(
+                "Audited {}/{} blocks | depth={} | cap reduction={}",
+                height + 1,
+                state.height,
+                calculated,
+                uncapped - calculated,
+            );
+        }
+    }
+
+    if previous_hash != state.header_hash {
+        bail!("Historical chain tip does not match stored state");
+    }
+
+    println!();
+    println!("========== CHAIN DEPTH AUDIT ==========");
+    println!("Height:             {}", state.height);
+    println!("Header hash:        {}", hex::encode(state.header_hash));
+    println!("Stored depth:       {}", state.depth);
+    println!("Calculated depth:   {}", calculated);
+    println!("Uncapped depth:     {}", uncapped);
+    println!("PoW-only depth:     {}", pow_only);
+    println!("Capped blocks:      {}", capped_blocks);
+    println!("Total cap reduction: {}", uncapped - calculated);
+    println!("Absolute mismatch:  {}", state.depth.abs_diff(calculated));
+
+    if calculated == state.depth {
+        println!("RESULT: Stored cumulative depth is correct.");
+    } else {
+        println!("RESULT: CUMULATIVE DEPTH MISMATCH");
+        bail!("Stored depth disagrees with historical work");
+    }
+
     Ok(())
 }
 

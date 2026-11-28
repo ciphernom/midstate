@@ -2008,6 +2008,55 @@ async fn process_state_rebuild(
         return Ok(());
     }
 
+    // The peer may advertise a different cumulative depth for
+    // an identical chain. Do not request blocks we already have.
+    if !is_fast_forward
+        && candidate_state.is_some()
+        && fork_height == self.state.height
+    {
+        let same_tip = headers.last().map_or(false, |h| {
+            h.height.checked_add(1) == Some(self.state.height)
+                && h.extension.final_hash == self.state.header_hash
+                && h.post_tx_midstate == self.state.midstate
+        });
+
+        let peer_depth = self.sync.session.as_ref()
+            .filter(|s| {
+                s.peer == peer
+                    && s.peer_height == self.state.height
+            })
+            .map(|s| s.peer_depth);
+
+        if let (true, Some(peer_depth)) = (same_tip, peer_depth) {
+            if peer_depth != self.state.depth {
+                tracing::warn!(
+                    "Chain depth discrepancy: peer={} height={} \
+                     local_depth={} peer_depth={} header={}",
+                    peer,
+                    self.state.height,
+                    self.state.depth,
+                    peer_depth,
+                    hex::encode(self.state.header_hash),
+                );
+            }
+
+            tracing::debug!(
+                "Peer {} has identical chain tip; no blocks required",
+                peer
+            );
+
+            self.sync.finish_sync();
+            self.sync.note_progress();
+            self.sync.set_last_sync_cursor(
+                Some(self.state.height.saturating_sub(1))
+            );
+            self.sync.clear_backup(&self.data_dir);
+            self.trigger_mining();
+
+            return Ok(());
+        }
+    }
+
     let headers_start_height = headers.first().map(|h| h.height).unwrap_or(0);
     
     // FIX: Only trigger deep-fork step-back if the fork point is actually behind our local tip.
@@ -4018,7 +4067,16 @@ async fn handle_message(
 
             Message::StateInfo { height, depth, midstate } => {
                 self.ack(channel);
-                tracing::debug!("Peer {} state: height={} depth={}", from, height, depth);
+                tracing::debug!(
+                    "Peer {} state: height={} depth={} midstate={} | local: height={} depth={} midstate={}",
+                    from,
+                    height,
+                    depth,
+                    hex::encode(midstate),
+                    self.state.height,
+                    self.state.depth,
+                    hex::encode(self.state.midstate),
+                );
 
                 let is_syncing = self.sync.is_in_progress() || self.sync.has_active_session();
                 let is_sync_peer = self.sync.is_sync_peer(from);
