@@ -1,0 +1,76 @@
+integer invariant cases: 20000
+all percentages: miner / dividend / unminted
+CAP SWEEP: standard bonds, equal mining, iid exact binomial
+150 minimum bonds 135 nominal capital 17280 92 bonds 68.4524 / 15.7738 / 15.7738
+180 minimum bonds 112 nominal capital 14336 92 bonds 82.1369 / 8.9316 / 8.9316
+200 minimum bonds 101 nominal capital 12928 92 bonds 90.9808 / 4.5096 / 4.5096
+220 minimum bonds 92 nominal capital 11776 92 bonds 97.5127 / 1.2437 / 1.2437
+263 minimum bonds 77 nominal capital 9856 92 bonds 99.9961 / 0.0019 / 0.0019
+300 minimum bonds 68 nominal capital 8704 92 bonds 100.0000 / 0.0000 / 0.0000
+COLLATERAL PARTICIPATION, cap 263
+1 1.3046 / 1.2875 / 97.4079
+10 13.0456 / 11.3430 / 75.6114
+25 32.6141 / 21.9646 / 45.4213
+30 39.1369 / 23.7978 / 37.0653
+46 60.0099 / 19.9950 / 19.9950
+50 65.2282 / 17.3859 / 17.3859
+60 78.2738 / 10.8631 / 10.8631
+70 91.1529 / 4.4235 / 4.4235
+77 97.7686 / 1.1157 / 1.1157
+80 99.0882 / 0.4559 / 0.4559
+92 99.9961 / 0.0019 / 0.0019
+97 99.9998 / 0.0001 / 0.0001
+WINDOW SWEEP, constant capacity/day (263/14), 92 evenly active
+1 96.7246 / 1.6377 / 1.6377 at exact mean quota 89.9509 / 5.0241 / 5.0250
+3 99.3693 / 0.3153 / 0.3153 at exact mean quota 94.2175 / 2.8912 / 2.8912
+7 99.9257 / 0.0372 / 0.0372 at exact mean quota 96.2080 / 1.8960 / 1.8960
+14 99.9961 / 0.0019 / 0.0019 at exact mean quota 97.3200 / 1.3400 / 1.3400
+30 100.0000 / 0.0000 / 0.0000 at exact mean quota 98.1688 / 0.9156 / 0.9156
+80% FARM / 20% COMMUNITY, community 20 mining bonds, 97 preexisting dividend bonds; farm bonds new
+0 20.0000 / 0.0000 / 80.0000 farm gross 0.0000%, community dividend 0.0000%
+1 21.3046 / 1.2833 / 77.4121 farm gross 1.3177%, community dividend 1.2702%
+10 33.0456 / 10.9171 / 56.0373 farm gross 14.0659%, community dividend 9.8968%
+30 59.1369 / 19.7985 / 21.0646 farm gross 43.8137%, community dividend 15.1217%
+46 80.0099 / 9.9950 / 9.9950 farm gross 63.2251%, community dividend 6.7799%
+60 97.0890 / 1.4555 / 1.4555 farm gross 77.6452%, community dividend 0.8993%
+62 98.4411 / 0.7795 / 0.7795 farm gross 78.7450%, community dividend 0.4755%
+77 99.9998 / 0.0001 / 0.0001 farm gross 79.9998%, community dividend 0.0001%
+92 100.0000 / 0.0000 / 0.0000 farm gross 80.0000%, community dividend 0.0000%
+PHASE IN 46 mining bonds
+0 100.0000 / 0.0000 / 0.0000
+0.25 90.0025 / 4.9988 / 4.9988
+0.5 80.0050 / 9.9975 / 9.9975
+0.75 70.0074 / 14.9963 / 14.9963
+1 60.0099 / 19.9950 / 19.9950
+RENT: 80% farm, added standard bond, subsidy gains per day in S, uniform dispatch
+1 18.7857 18.7857
+10 187.8571 18.7857
+30 563.5714 18.7857
+46 864.1429 18.7857
+55 1032.3028 18.2677
+60 1110.0813 12.6767
+61 1120.8147 10.7334
+62 1129.5519 8.7372
+65 1145.1753 3.6792
+70 1151.5190 0.3901
+77 1151.9965 0.0041
+80 1151.9997 0.0004
+SKEW, 92 mining bonds, 80/20 hash, farm 30 community 62
+iid 59.1369 / 19.7985 / 21.0646
+least used 17 59.0433 / 20.0141 / 20.9426 observed hash [0.80098214 0.19901786]
+least used 42 59.1098 / 19.9959 / 20.8943 observed hash [0.80022817 0.19977183]
+least used 91 59.2515 / 19.9530 / 20.7955 observed hash [0.79847222 0.20152778]
+ACTIVATION manipulation: fixed cap, other group 20 bonds, 20% hash
+community own miner income per scheduled S independent of farm count: 0.1999999473925999
+CAPACITY at changing block rate: fixed 20160 heights; pure time comparison, 92 equal bonds
+0.5 99.9961 / 0.0019 / 0.0019 100.0000 / 0.0000 / 0.0000
+1 99.9961 / 0.0019 / 0.0019 99.9961 / 0.0019 / 0.0019
+2 99.9961 / 0.0019 / 0.0019 60.0099 / 19.9950 / 19.9950
+4 99.9961 / 0.0019 / 0.0019 30.0050 / 20.9918 / 49.0032
+CONCENTRATION: two equally sized initial cohorts; reinvestment vs spend
+0.01 365 50.09116645672893
+0.01 1825 50.45416109433031
+0.1 365 50.904103760186096
+0.1 1825 54.34966189155036
+0.25 365 52.22840104582663
+0.25 1825 60.067019707240014
