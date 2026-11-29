@@ -243,6 +243,13 @@ enum Command {
         /// Requires MIDSTATE_LICENSE_WALLET_PASSWORD in the environment.
         #[arg(long)]
         license_wallet: Option<PathBuf>,
+
+        /// Bonded PoW: a mining key file (`midstate bond-key new`). Templates
+        /// this node builds, for its own miner and for pools on its RPC, carry
+        /// the bond delegated to the key that is furthest under its quota, and
+        /// the node signs each solved block with one of the key's leaves.
+        #[arg(long)]
+        bond_key: Option<PathBuf>,
     },
     /// Create, restore, inspect, and spend from a local wallet.dat.
     Wallet {
@@ -494,6 +501,45 @@ enum Command {
         #[arg(long, default_value = "checkpoints.bin")]
         out: PathBuf,
     },
+    /// Bonded PoW mining keys. Bond owners delegate to a key's root
+    /// (`wallet bond-register`, `wallet bond-delegate`); a node started with
+    /// `--bond-key` signs its bonded blocks with it.
+    BondKey {
+        #[command(subcommand)]
+        action: BondKeyAction,
+    },
+    /// Bonded PoW: the quota price, floor and royalty now, or one bond's
+    /// registration and quota use.
+    Bonds {
+        /// A bond's coin id, to show that bond only.
+        #[arg(long)]
+        bond: Option<String>,
+        #[arg(long, default_value = "8545")]
+        rpc_port: u16,
+        #[arg(long, default_value = "127.0.0.1")]
+        rpc_host: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum BondKeyAction {
+    /// Make a new mining key file. Keep one file per running node: two nodes
+    /// signing with copies of one key would reuse its one-time leaves.
+    New {
+        /// Where to write the key (it holds a secret seed).
+        #[arg(long)]
+        out: PathBuf,
+        /// Tree height: 2^height signed blocks. 16 lasts about 45 days of
+        /// every block on the network; 18 four times that, and takes four
+        /// times as long to load.
+        #[arg(long, default_value_t = midstate::bond_node::DEFAULT_KEY_HEIGHT)]
+        height: u32,
+    },
+    /// Print a mining key's root and how many signatures it has left.
+    Show {
+        #[arg(long)]
+        path: PathBuf,
+    },
 }
 
 /// Midstate Walk attempts per second over `threads` threads for `duration`,
@@ -670,6 +716,88 @@ enum WalletAction {
         /// Label stored alongside the address.
         #[arg(long)]
         label: Option<String>,
+    },
+    /// Bonded PoW: register a bond coin with Midstate, signed by its owner
+    /// key. The bond comes from the desktop wallet's bond book beside this
+    /// wallet file (`--bond`), or by its terms (`--identifier`, `--unlock`,
+    /// `--owner-pk`, `--value`, `--salt`). Its owner key is this wallet's: an
+    /// MSS tree it holds, or the bond's own key derived from the recovery
+    /// phrase. A bond on the legacy list (registered with Midwimble before
+    /// bonded PoW was proposed) can name a royalty payout address; without
+    /// `--payout` the wallet makes a new reusable MSS address for it.
+    BondRegister {
+        #[arg(long, default_value_os_t = default_wallet_path())]
+        path: PathBuf,
+        /// The bond's coin id, as `wallet bond-list` prints it.
+        #[arg(long)]
+        bond: Option<String>,
+        /// The script's 32-byte identifier (its Midwimble mining key).
+        #[arg(long)]
+        identifier: Option<String>,
+        /// The script's lock height (`bonded_until`).
+        #[arg(long)]
+        unlock: Option<u64>,
+        /// The script's owner public key (an MSS root).
+        #[arg(long)]
+        owner_pk: Option<String>,
+        #[arg(long)]
+        value: Option<u64>,
+        #[arg(long)]
+        salt: Option<String>,
+        /// Delegate mining to this MSS root (a `bond-key` root).
+        #[arg(long)]
+        mining_root: Option<String>,
+        /// Delegate mining to the root of this mining key file.
+        #[arg(long)]
+        mining_key: Option<PathBuf>,
+        /// End the delegation at this height (default: the bond's eligibility end).
+        #[arg(long)]
+        delegate_until: Option<u64>,
+        /// Royalty payout address for a listed bond (an MSS address: royalties
+        /// arrive many times).
+        #[arg(long)]
+        payout: Option<String>,
+        /// Register a listed bond without a payout address (no royalty).
+        #[arg(long)]
+        no_payout: bool,
+        #[arg(long, default_value = "8545")]
+        rpc_port: u16,
+        #[arg(long, default_value = "127.0.0.1")]
+        rpc_host: String,
+    },
+    /// Bonded PoW: change who may mine with a registered bond, from the next
+    /// block. Signed by the bond's owner key, as `wallet bond-register` finds it.
+    BondDelegate {
+        #[arg(long, default_value_os_t = default_wallet_path())]
+        path: PathBuf,
+        /// The bond's coin id.
+        #[arg(long)]
+        bond: String,
+        /// Delegate to this MSS root.
+        #[arg(long)]
+        mining_root: Option<String>,
+        /// Delegate to the root of this mining key file.
+        #[arg(long)]
+        mining_key: Option<PathBuf>,
+        /// Take the delegation away: nobody mines with the bond.
+        #[arg(long)]
+        none: bool,
+        /// End the delegation at this height (default: the bond's eligibility end).
+        #[arg(long)]
+        until: Option<u64>,
+        #[arg(long, default_value = "8545")]
+        rpc_port: u16,
+        #[arg(long, default_value = "127.0.0.1")]
+        rpc_host: String,
+    },
+    /// Bonded PoW: the bonds in this wallet's bond book, and where each stands.
+    BondList {
+        #[arg(long, default_value_os_t = default_wallet_path())]
+        path: PathBuf,
+        #[arg(long, default_value = "8545")]
+        rpc_port: u16,
+        #[arg(long, default_value = "127.0.0.1")]
+        rpc_host: String,
     },
     /// List the coins this wallet holds.
     List {
@@ -1337,7 +1465,7 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Command::Node { data_dir, port, rpc_port, rpc_bind, peer, mine, threads,
-                verify_threads, listen, config, prune, rich_list, license_wallet, backend } => {
+                verify_threads, listen, config, prune, rich_list, license_wallet, backend, bond_key } => {
                     midstate::core::gpu_mining::set_backend(match backend.to_ascii_lowercase().as_str() {
                         "gpu"  => midstate::core::gpu_mining::Backend::Gpu,
                         "cpu"  => midstate::core::gpu_mining::Backend::Cpu,
@@ -1348,7 +1476,7 @@ async fn main() -> Result<()> {
                         }
                     });
                     run_node(data_dir, port, rpc_port, rpc_bind, peer, mine, threads,
-                             verify_threads, listen, config, prune, rich_list, license_wallet).await
+                             verify_threads, listen, config, prune, rich_list, license_wallet, bond_key).await
                 }
         Command::Wallet { action } => handle_wallet(action).await,
         Command::Commit { rpc_port, rpc_host, coin, dest } => {
@@ -1375,6 +1503,8 @@ async fn main() -> Result<()> {
         }
         Command::AuditDepth { data_dir } => audit_depth(data_dir),
         Command::Checkpoints { data_dir, to, out } => write_checkpoints(data_dir, to, out),
+        Command::BondKey { action } => bond_key_command(action),
+        Command::Bonds { bond, rpc_port, rpc_host } => bonds_status(bond, rpc_port, rpc_host).await,
         Command::BenchPow { seconds, threads, gpu, gpu_adapter, gpu_walks, with_cpu, interleave } => {
             if interleave {
                 midstate::core::walk::print_interleave(seconds, threads, midstate::rpc::miner_mode::temp_c);
@@ -1659,15 +1789,15 @@ async fn wallet_scan(path: &PathBuf, rpc_port: u16, rpc_host: String, from_genes
             match client.post(&mss_url).json(&req).send().await {
                 Ok(resp) => {
                     if let Ok(mss_resp) = resp.json::<rpc::GetMssStateResponse>().await {
-                        if mss_resp.next_index > mss_key.next_leaf {
+                        // Audit N9: an answer past the tree's capacity is one no honest
+                        // node gives; adopting it, even clamped, leaves nothing to sign
+                        // with. Ignore it (the strict check before signing refuses it).
+                        let capacity = 1u64.checked_shl(mss_key.height as u32).unwrap_or(u64::MAX);
+                        if mss_resp.next_index > capacity {
+                            println!("  MSS {}: node-reported leaf {} exceeds capacity {} — ignored",
+                                hex::encode(&mss_key.master_pk), mss_resp.next_index, capacity);
+                        } else if mss_resp.next_index > mss_key.next_leaf {
                             const SAFETY_MARGIN: u64 = 20;
-                            // Audit N9: cap the fast-forward at the tree capacity (2^height)
-                            // and flag an impossible node answer rather than trusting it.
-                            let capacity = 1u64 << mss_key.height;
-                            if mss_resp.next_index > capacity {
-                                println!("  MSS {}: node-reported leaf {} exceeds capacity {} — clamping (treating as suspect)",
-                                    hex::encode(&mss_key.master_pk), mss_resp.next_index, capacity);
-                            }
                             let new_leaf = mss_resp.next_index.saturating_add(SAFETY_MARGIN).min(capacity);
                             println!("  MSS {}: advancing leaf {} -> {}",
                                 hex::encode(&mss_key.master_pk), mss_key.next_leaf, new_leaf);
@@ -2359,6 +2489,19 @@ async fn handle_wallet(action: WalletAction) -> Result<()> {
         WalletAction::GenerateMss { path, height, label } => {
             wallet_generate_mss(&path, height, label)
         }
+        WalletAction::BondRegister {
+            path, bond, identifier, unlock, owner_pk, value, salt, mining_root, mining_key,
+            delegate_until, payout, no_payout, rpc_port, rpc_host,
+        } => {
+            let terms = BondTermsArgs { bond, identifier, unlock, owner_pk, value, salt };
+            let root = mining_root_arg(mining_root, mining_key, false)?;
+            wallet_bond_register(&path, terms, root, delegate_until, payout, no_payout, rpc_port, rpc_host).await
+        }
+        WalletAction::BondDelegate { path, bond, mining_root, mining_key, none, until, rpc_port, rpc_host } => {
+            let root = mining_root_arg(mining_root, mining_key, none)?;
+            wallet_bond_delegate(&path, &bond, root, until, rpc_port, rpc_host).await
+        }
+        WalletAction::BondList { path, rpc_port, rpc_host } => wallet_bond_list(&path, rpc_port, rpc_host).await,
         WalletAction::Mix { path, rpc_port, rpc_host, denomination, coin, join, pay_fee, timeout } => {
             wallet_mix(&path, rpc_port, rpc_host, denomination, coin, join, pay_fee, timeout, None).await
         }
@@ -2865,6 +3008,54 @@ async fn wallet_balance(path: &PathBuf, rpc_port: u16, rpc_host: String) -> Resu
     Ok(())
 }
 
+/// Before signing with any MSS tree: take each tree's counter up to what the
+/// node has seen signed (chain and mempool), plus a margin, so a restored or
+/// copied wallet never signs a leaf twice. Strict: no answer, no signature.
+///
+/// A node answer past the tree's capacity is refused, not clamped. No honest
+/// node can see such a leaf (the index ignores out-of-range leaf indices), and
+/// adopting it — even clamped to capacity — leaves the key with nothing to
+/// sign with.
+async fn verify_mss_safety(client: &reqwest::Client, rpc_host: &str, rpc_port: u16, wallet: &mut Wallet) -> Result<()> {
+    if wallet.data.mss_keys.is_empty() {
+        return Ok(());
+    }
+    println!("Connecting to node to verify MSS safety indices...");
+    let mss_url = format!("http://{}:{}/mss_state", rpc_host, rpc_port);
+    for i in 0..wallet.data.mss_keys.len() {
+        let master_pk = wallet.data.mss_keys[i].master_pk;
+        let current_leaf = wallet.data.mss_keys[i].next_leaf;
+        let req = rpc::GetMssStateRequest { master_pk: hex::encode(master_pk) };
+        let response = client.post(&mss_url).json(&req).send().await
+            .context("CRITICAL: Could not connect to node. Aborting to prevent MSS key reuse.")?;
+        if !response.status().is_success() {
+            anyhow::bail!("Safety Check Failed: Node returned error checking MSS state.");
+        }
+        let mss_resp: rpc::GetMssStateResponse = response.json().await
+            .context("Safety Check Failed: Invalid response from node.")?;
+        let capacity = 1u64.checked_shl(wallet.data.mss_keys[i].height as u32).unwrap_or(u64::MAX);
+        if mss_resp.next_index > capacity {
+            anyhow::bail!(
+                "Safety Check Failed: the node reports leaf {} for MSS key {}, which has only {} leaves. \
+                 No honest node can report that; nothing was signed. Use another node.",
+                mss_resp.next_index, hex::encode(master_pk), capacity
+            );
+        }
+        if mss_resp.next_index > current_leaf {
+            const SAFETY_MARGIN: u64 = 20;
+            let new_leaf = mss_resp.next_index.saturating_add(SAFETY_MARGIN).min(capacity);
+            println!(
+                "  ⚠️  MSS Key {}: the network has seen leaf {} (local {}); advancing to {}",
+                hex::encode(master_pk), mss_resp.next_index, current_leaf, new_leaf
+            );
+            wallet.data.mss_keys[i].set_next_leaf(new_leaf);
+            wallet.save().context("Failed to save updated wallet state")?;
+        }
+    }
+    println!("  ✓ MSS indices verified safe.");
+    Ok(())
+}
+
 async fn wallet_consolidate(
     path: &PathBuf,
     rpc_port: u16,
@@ -2880,40 +3071,8 @@ async fn wallet_consolidate(
     // never consulted /mss_state. After a restore (every tree re-derives at
     // next_leaf = 0) that re-signs already-spent leaves — key reuse before block
     // 340,000, a failed/burned send after it. Run the same leaf-safety check here
-    // before signing. (The fuller WT1 fix moves this into the signing functions so
-    // `wallet reveal` and mix inputs cannot bypass it either.)
-    if !wallet.data.mss_keys.is_empty() {
-        println!("Connecting to node to verify MSS safety indices...");
-        let mss_url = format!("http://{}:{}/mss_state", rpc_host, rpc_port);
-        for i in 0..wallet.data.mss_keys.len() {
-            let master_pk = wallet.data.mss_keys[i].master_pk;
-            let current_leaf = wallet.data.mss_keys[i].next_leaf;
-            let req = rpc::GetMssStateRequest { master_pk: hex::encode(master_pk) };
-            // Strict: if the node is unreachable, abort rather than risk reuse.
-            let response = client.post(&mss_url).json(&req).send().await
-                .context("CRITICAL: Could not connect to node. Aborting to prevent MSS key reuse.")?;
-            if !response.status().is_success() {
-                anyhow::bail!("Safety Check Failed: Node returned error checking MSS state.");
-            }
-            let mss_resp: rpc::GetMssStateResponse = response.json().await
-                .context("Safety Check Failed: Invalid response from node.")?;
-            if mss_resp.next_index > current_leaf {
-                const SAFETY_MARGIN: u64 = 20;
-                // Audit N9: never fast-forward past the tree capacity (2^height).
-                let capacity = 1u64 << wallet.data.mss_keys[i].height;
-                if mss_resp.next_index > capacity {
-                    println!("  ⚠️  MSS Key {}: node-reported leaf {} exceeds capacity {} — clamping",
-                        hex::encode(&master_pk), mss_resp.next_index, capacity);
-                }
-                let new_leaf = mss_resp.next_index.saturating_add(SAFETY_MARGIN).min(capacity);
-                println!("  ⚠️  MSS Key {}: advancing leaf {} -> {} before consolidate",
-                    hex::encode(&master_pk), current_leaf, new_leaf);
-                wallet.data.mss_keys[i].set_next_leaf(new_leaf);
-                wallet.save().context("Failed to save updated wallet state")?;
-            }
-        }
-        println!("  ✓ MSS indices verified safe.");
-    }
+    // before signing. `wallet reveal` and `wallet mix` run it too.
+    verify_mss_safety(&client, &rpc_host, rpc_port, &mut wallet).await?;
 
     let target_addr = midstate::core::types::parse_address_flexible(&address_str)
         .map_err(|e| anyhow::anyhow!(e))?;
@@ -3457,73 +3616,7 @@ async fn wallet_send(
     let client = reqwest::Client::new();
 
     // MSS Index Verification
-    if !wallet.data.mss_keys.is_empty() {
-        println!("Connecting to node to verify MSS safety indices...");
-        let mss_url = format!("http://{}:{}/mss_state", rpc_host, rpc_port);
-
-        for i in 0..wallet.data.mss_keys.len() {
-            let master_pk = wallet.data.mss_keys[i].master_pk;
-            let current_leaf = wallet.data.mss_keys[i].next_leaf;
-
-            let req = rpc::GetMssStateRequest {
-                master_pk: hex::encode(master_pk),
-            };
-
-            // STRICT SAFETY: We use context() to ensure that if the node is offline,
-            // the program crashes here rather than risking a reuse of the private key.
-            let response = client
-                .post(&mss_url)
-                .json(&req)
-                .send()
-                .await
-                .context(
-                    "CRITICAL: Could not connect to node. Aborting to prevent MSS key reuse.",
-                )?;
-
-            if !response.status().is_success() {
-                anyhow::bail!("Safety Check Failed: Node returned error checking MSS state.");
-            }
-
-            let mss_resp: rpc::GetMssStateResponse = response
-                .json()
-                .await
-                .context("Safety Check Failed: Invalid response from node.")?;
-
-            // If the node has seen more signatures than we have locally, FAST FORWARD.
-            if mss_resp.next_index > current_leaf {
-                const SAFETY_MARGIN: u64 = 20;
-                // Audit N9: never fast-forward past the tree capacity (2^height); treat
-                // an implausibly large node answer as suspect, not authoritative.
-                let capacity = 1u64 << wallet.data.mss_keys[i].height;
-                if mss_resp.next_index > capacity {
-                    println!(
-                        "  ⚠️  MSS Key {}: node-reported leaf {} exceeds capacity {} — clamping",
-                        hex::encode(&master_pk),
-                        mss_resp.next_index,
-                        capacity
-                    );
-                }
-                let new_leaf = mss_resp
-                    .next_index
-                    .saturating_add(SAFETY_MARGIN)
-                    .min(capacity);
-
-                println!(
-                    "  ⚠️  MSS Key {}: Old state detected (Node: {}, Local: {})",
-                    hex::encode(&master_pk),
-                    mss_resp.next_index,
-                    current_leaf
-                );
-                println!("      Fast-forwarding index to {} to ensure safety.", new_leaf);
-
-                wallet.data.mss_keys[i].set_next_leaf(new_leaf);
-
-                // Save immediately. If save fails, we crash before signing.
-                wallet.save().context("Failed to save updated wallet state")?;
-            }
-        }
-        println!("  ✓ MSS indices verified safe.");
-    }
+    verify_mss_safety(&client, &rpc_host, rpc_port, &mut wallet).await?;
 
     let recipient_specs: Vec<ParsedOutput> = to_args
         .iter()
@@ -3935,12 +4028,26 @@ async fn submit_commit(
     rpc_host: &str, 
     commitment: &[u8; 32]) -> 
     Result<()> {
-    let (required_pow, current_height, header_hash) = fetch_state_info(client, rpc_port, rpc_host).await?;
-    println!("Mining PoW locally (difficulty: {} leading zeros, height: {})...", required_pow, current_height);
-    let commitment_owned = *commitment;
-    let spam_nonce = tokio::task::spawn_blocking(move || {
-        midstate::core::transaction::mine_pow(&commitment_owned, required_pow, current_height, header_hash)
-    }).await?;
+    // One anchor holds 2^32 nonces, and under heavy spam that can hold no
+    // solution at all; the next block's header is a fresh space.
+    let spam_nonce = loop {
+        let (required_pow, current_height, header_hash) = fetch_state_info(client, rpc_port, rpc_host).await?;
+        println!("Mining PoW locally (difficulty: {} leading zeros, height: {})...", required_pow, current_height);
+        let commitment_owned = *commitment;
+        let found = tokio::task::spawn_blocking(move || {
+            midstate::core::transaction::mine_pow(&commitment_owned, required_pow, current_height, header_hash)
+        }).await?;
+        if let Some(n) = found {
+            break n;
+        }
+        println!("  No nonce works under block {current_height}'s header; waiting for the next block...");
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            if fetch_state_info(client, rpc_port, rpc_host).await?.1 != current_height {
+                break;
+            }
+        }
+    };
     
 
     
@@ -4115,6 +4222,8 @@ async fn wallet_mix(
     let mut wallet = Wallet::open(path, &password)?;
     let client = reqwest::Client::new();
     let base_url = format!("http://{}:{}", rpc_host, rpc_port);
+    // Signs its input with `sign_mix_input`: same leaf check as send.
+    verify_mss_safety(&client, &rpc_host, rpc_port, &mut wallet).await?;
 
     // Find live coins
     let live_coins = spendable_coins_rpc(&client, rpc_port, &rpc_host, &wallet).await?;
@@ -4746,6 +4855,8 @@ async fn wallet_reveal(
     }
 
     let client = reqwest::Client::new();
+    // Signs MSS inputs: same leaf check as send and consolidate (audit H3).
+    verify_mss_safety(&client, &rpc_host, rpc_port, &mut wallet).await?;
 
     for commitment in targets {
         let pending = match wallet.find_pending(&commitment) {
@@ -6003,6 +6114,389 @@ println!("\n✓ MSS Address Generated!");
     Ok(())
 }
 
+// ── Bonded PoW ──────────────────────────────────────────────────────────────
+
+/// A bond's terms, from the bond book (`bond`) or given by hand.
+struct BondTermsArgs {
+    bond: Option<String>,
+    identifier: Option<String>,
+    unlock: Option<u64>,
+    owner_pk: Option<String>,
+    value: Option<u64>,
+    salt: Option<String>,
+}
+
+fn hex32_arg(s: &str, what: &str) -> Result<[u8; 32]> {
+    let mut out = [0u8; 32];
+    hex::decode_to_slice(s.trim(), &mut out).map_err(|_| anyhow::anyhow!("{what} must be 64 hex characters"))?;
+    Ok(out)
+}
+
+/// `--mining-root`, `--mining-key` or (`none`) no delegate. Exactly one.
+fn mining_root_arg(root: Option<String>, key: Option<PathBuf>, none: bool) -> Result<Option<[u8; 32]>> {
+    match (root, key, none) {
+        (Some(r), None, false) => Ok(Some(hex32_arg(&r, "--mining-root")?)),
+        (None, Some(k), false) => {
+            let info = midstate::bond_node::peek_key(&k)?;
+            let root = info.root.ok_or_else(|| anyhow::anyhow!("{} records no root; load it on a node first", k.display()))?;
+            if info.remaining() == 0 {
+                anyhow::bail!("{} has no signatures left", k.display());
+            }
+            Ok(Some(root))
+        }
+        (None, None, _) => Ok(None),
+        _ => anyhow::bail!("give one of --mining-root, --mining-key or --none"),
+    }
+}
+
+async fn rpc_json(req: reqwest::RequestBuilder) -> Result<serde_json::Value> {
+    let resp = req.send().await?;
+    let ok = resp.status().is_success();
+    let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+    if !ok {
+        anyhow::bail!("{}", body["error"].as_str().unwrap_or("the node refused the request"));
+    }
+    Ok(body)
+}
+
+/// The next unused leaf of `master_pk` by the node's count: the chain, its
+/// mempool and its bond pool.
+async fn node_next_leaf(client: &reqwest::Client, base: &str, master_pk: &[u8; 32]) -> Result<u64> {
+    let v = rpc_json(
+        client.post(format!("{base}/mss_state")).json(&serde_json::json!({ "master_pk": hex::encode(master_pk) })),
+    )
+    .await?;
+    v["next_index"].as_u64().ok_or_else(|| anyhow::anyhow!("the node did not say the key's next leaf"))
+}
+
+/// The bond's owner key, if this wallet holds it: one of its MSS trees, or
+/// the bond's own tree derived from the recovery phrase. `true` for a tree
+/// the wallet file keeps (its counter is saved there).
+fn bond_owner_key(
+    wallet: &Wallet,
+    owner_pk: &[u8; 32],
+    terms: Option<(&[u8; 32], u64)>,
+) -> Result<(midstate::core::mss::MssKeypair, bool)> {
+    if let Some(k) = wallet.data.mss_keys.iter().find(|k| &k.master_pk == owner_pk) {
+        return Ok((k.clone(), true));
+    }
+    let (Some(master), Some((identifier, unlock))) = (wallet.data.master_seed, terms) else {
+        anyhow::bail!(
+            "this wallet does not hold the owner key {} (not one of its MSS trees, and no bond terms to derive it from)",
+            hex::encode(owner_pk)
+        );
+    };
+    println!("Deriving the bond's owner key from the recovery phrase...");
+    let kp = midstate::wallet::bonds::derive_owner(&master, identifier, unlock)?;
+    if &kp.master_pk != owner_pk {
+        anyhow::bail!("this wallet's recovery phrase does not hold the bond's owner key {}", hex::encode(owner_pk));
+    }
+    Ok((kp, false))
+}
+
+/// Sign with the first leaf no record has used, and save it as used before
+/// anything is sent: in the wallet file for a wallet tree, in the bond book
+/// when the bond is there. Returns the leaf.
+async fn reserve_owner_leaf(
+    client: &reqwest::Client,
+    base: &str,
+    wallet: &mut Wallet,
+    key: &midstate::core::mss::MssKeypair,
+    in_wallet: bool,
+    book: Option<(&std::path::Path, &midstate::wallet::bonds::BookBond)>,
+) -> Result<u64> {
+    let chain = node_next_leaf(client, base, &key.master_pk).await?;
+    let leaf = chain.max(key.next_leaf).max(book.map_or(0, |(_, b)| b.owner_next_leaf));
+    if leaf >= 1u64 << key.height {
+        anyhow::bail!("the owner key {} has no signatures left", hex::encode(key.master_pk));
+    }
+    if in_wallet {
+        if let Some(k) = wallet.data.mss_keys.iter_mut().find(|k| k.master_pk == key.master_pk) {
+            k.set_next_leaf(leaf + 1);
+        }
+        wallet.save()?;
+    }
+    if let Some((path, b)) = book {
+        midstate::wallet::bonds::bump_owner_leaf(path, &b.coin_id(), leaf + 1)?;
+    }
+    Ok(leaf)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn wallet_bond_register(
+    path: &PathBuf,
+    terms: BondTermsArgs,
+    mining_root: Option<[u8; 32]>,
+    delegate_until: Option<u64>,
+    payout: Option<String>,
+    no_payout: bool,
+    rpc_port: u16,
+    rpc_host: String,
+) -> Result<()> {
+    use midstate::core::bonded_pow as bp;
+    use midstate::core::bonds::BondOpening;
+    let book_file = midstate::wallet::bonds::book_path(path);
+    let book = midstate::wallet::bonds::read_book(&book_file)?;
+    let (opening, entry) = match (&terms.bond, &terms.salt) {
+        (Some(id), None) => {
+            let id = hex32_arg(id, "--bond")?;
+            let e = book
+                .iter()
+                .find(|b| b.coin_id() == id)
+                .ok_or_else(|| anyhow::anyhow!("bond {} is not in {}; give its terms instead", hex::encode(id), book_file.display()))?;
+            (e.opening(), Some(e.clone()))
+        }
+        (None, Some(salt)) => {
+            let need = |x: Option<&String>, n: &str| x.cloned().ok_or_else(|| anyhow::anyhow!("--{n} is needed with --salt"));
+            let opening = BondOpening {
+                identifier: hex32_arg(&need(terms.identifier.as_ref(), "identifier")?, "--identifier")?,
+                unlock_height: terms.unlock.ok_or_else(|| anyhow::anyhow!("--unlock is needed with --salt"))?,
+                owner_pk: hex32_arg(&need(terms.owner_pk.as_ref(), "owner-pk")?, "--owner-pk")?,
+                value: terms.value.ok_or_else(|| anyhow::anyhow!("--value is needed with --salt"))?,
+                salt: hex32_arg(salt, "--salt")?,
+            };
+            let entry = book.iter().find(|b| b.coin_id() == opening.coin_id()).cloned();
+            (opening, entry)
+        }
+        (None, None) if book.len() == 1 => (book[0].opening(), Some(book[0].clone())),
+        _ => anyhow::bail!("name the bond with --bond <coin id> (see `wallet bond-list`), or give --salt and its other terms"),
+    };
+    if entry.as_ref().is_some_and(|e| e.owner == "Rented") {
+        anyhow::bail!("this bond is rented to this wallet; its owner registers it");
+    }
+    let id = opening.coin_id();
+    let client = reqwest::Client::new();
+    let base = format!("http://{}:{}", rpc_host, rpc_port);
+
+    // Everything that can be checked before a leaf is spent on it.
+    let params = rpc_json(client.get(format!("{base}/bond_params"))).await?;
+    let h = params["height"].as_u64().unwrap_or(0);
+    if h < bp::REGISTER_HEIGHT {
+        anyhow::bail!("bonds register from height {} (the next block is {})", bp::REGISTER_HEIGHT, h);
+    }
+    if !bp::registration_ok(h, opening.value, opening.unlock_height) {
+        anyhow::bail!(
+            "this bond cannot register at height {h}: it needs a power-of-two value of at least {} (it has {}) \
+             and a lock past {} (it unlocks at {})",
+            bp::min_bond_value(h),
+            opening.value,
+            h + bp::WINDOW + bp::MARGIN,
+            opening.unlock_height
+        );
+    }
+    if !check_coin_rpc(&client, rpc_port, &rpc_host, &hex::encode(id)).await? {
+        anyhow::bail!("bond coin {} is not unspent on chain (is its funding confirmed?)", hex::encode(id));
+    }
+    let existing = client.get(format!("{base}/bond/{}", hex::encode(id))).send().await?;
+    if existing.status().is_success() {
+        anyhow::bail!("bond {} is registered or queued already (`midstate bonds --bond {}`)", hex::encode(id), hex::encode(id));
+    }
+    let eligible_until = bp::eligible_until(opening.unlock_height);
+    let delegate_until = match (mining_root, delegate_until) {
+        (None, _) => 0,
+        (Some(_), Some(u)) if u > eligible_until => anyhow::bail!("--delegate-until is past the bond's eligibility end {eligible_until}"),
+        (Some(_), Some(u)) => u,
+        (Some(_), None) => eligible_until,
+    };
+    let listed = bp::LEGACY_BONDS.binary_search_by(|b| b.coin_id.cmp(&id)).is_ok();
+    if payout.is_some() && !listed {
+        anyhow::bail!("only bonds on the legacy list take a payout address, and {} is not on it", hex::encode(id));
+    }
+
+    let password = read_password("Password: ")?;
+    let mut wallet = Wallet::open(path, &password)?;
+    let payout = match (listed && !no_payout, payout) {
+        (false, _) => None,
+        (true, Some(a)) => Some(midstate::core::types::parse_address_flexible(a.trim()).map_err(|e| anyhow::anyhow!(e))?),
+        (true, None) => {
+            println!("This bond is on the legacy list. Making a reusable MSS address for its royalties...");
+            let address = wallet.generate_mss(10, Some(format!("bond royalty {}", &hex::encode(id)[..8])))?;
+            Some(address)
+        }
+    };
+    let (mut key, in_wallet) = bond_owner_key(&wallet, &opening.owner_pk, Some((&opening.identifier, opening.unlock_height)))?;
+    let leaf = reserve_owner_leaf(&client, &base, &mut wallet, &key, in_wallet, entry.as_ref().map(|e| (book_file.as_path(), e))).await?;
+    let op = midstate::wallet::bonds::register(&opening, &mut key, leaf, mining_root, delegate_until, payout)?;
+    rpc_json(client.post(format!("{base}/bond/submit")).json(&op)).await?;
+
+    println!("Registration queued for bond {}", hex::encode(id));
+    println!("  Value:          {} ({} blocks of quota at height {h})", opening.value, opening.value / bp::quota_price(h).max(1));
+    println!(
+        "  Mines from:     {} blocks after the block that takes it (about {}) to {}",
+        bp::WINDOW,
+        h + bp::WINDOW,
+        eligible_until
+    );
+    match mining_root {
+        Some(r) => println!("  Delegated to:   {} until {}", hex::encode(r), delegate_until),
+        None => println!("  Delegated to:   nobody (`wallet bond-delegate` to change)"),
+    }
+    if let Some(p) = payout {
+        println!("  Royalty to:     {}", midstate::core::types::encode_address_with_checksum(&p));
+    } else if listed {
+        println!("  Royalty:        none (registered with --no-payout)");
+    }
+    println!("  Owner key leaf: {leaf}");
+    Ok(())
+}
+
+async fn wallet_bond_delegate(
+    path: &PathBuf,
+    bond: &str,
+    mining_root: Option<[u8; 32]>,
+    until: Option<u64>,
+    rpc_port: u16,
+    rpc_host: String,
+) -> Result<()> {
+    let id = hex32_arg(bond, "--bond")?;
+    let client = reqwest::Client::new();
+    let base = format!("http://{}:{}", rpc_host, rpc_port);
+    let info = rpc_json(client.get(format!("{base}/bond/{}", hex::encode(id)))).await?;
+    let record = &info["record"];
+    if record.is_null() {
+        anyhow::bail!("bond {} is not registered yet (its registration may still be queued)", hex::encode(id));
+    }
+    let owner = hex32_arg(record["owner"].as_str().unwrap_or(""), "the record's owner")?;
+    let eligible_until = record["eligible_until"].as_u64().unwrap_or(0);
+    let h = info["height"].as_u64().unwrap_or(0);
+    if h >= eligible_until {
+        anyhow::bail!("bond {} can no longer mine (eligibility ended at {eligible_until})", hex::encode(id));
+    }
+    let delegate_until = match (mining_root, until) {
+        (None, _) => 0,
+        (Some(_), Some(u)) if u > eligible_until => anyhow::bail!("--until is past the bond's eligibility end {eligible_until}"),
+        (Some(_), Some(u)) => u,
+        (Some(_), None) => eligible_until,
+    };
+    // The next sequence after the record's and any delegation already queued.
+    let queued_seq = info["queued"]
+        .as_array()
+        .map(|q| q.iter().filter_map(|op| op["Delegate"]["seq"].as_u64()).max().unwrap_or(0))
+        .unwrap_or(0);
+    let seq = record["delegate_seq"].as_u64().unwrap_or(0).max(queued_seq) + 1;
+
+    let book_file = midstate::wallet::bonds::book_path(path);
+    let book = midstate::wallet::bonds::read_book(&book_file)?;
+    let entry = book.iter().find(|b| b.coin_id() == id).cloned();
+    let password = read_password("Password: ")?;
+    let mut wallet = Wallet::open(path, &password)?;
+    let (mut key, in_wallet) = bond_owner_key(&wallet, &owner, entry.as_ref().map(|e| (&e.mining_key, e.bonded_until)))?;
+    let leaf = reserve_owner_leaf(&client, &base, &mut wallet, &key, in_wallet, entry.as_ref().map(|e| (book_file.as_path(), e))).await?;
+    let op = midstate::wallet::bonds::delegate(&id, seq, &mut key, leaf, mining_root, delegate_until)?;
+    rpc_json(client.post(format!("{base}/bond/submit")).json(&op)).await?;
+    println!("Delegation {seq} queued for bond {}", hex::encode(id));
+    match mining_root {
+        Some(r) => println!("  Mining key: {} until {delegate_until}, from the block after it is mined", hex::encode(r)),
+        None => println!("  Mining key: none, from the block after it is mined"),
+    }
+    let left = (1u64 << key.height).saturating_sub(leaf + 1);
+    println!("  Owner key leaf: {leaf} ({left} left; the unbond needs one)");
+    if left <= 1 {
+        println!("  WARNING: keep the last leaf for the unbond: do not delegate this bond again.");
+    }
+    Ok(())
+}
+
+async fn wallet_bond_list(path: &PathBuf, rpc_port: u16, rpc_host: String) -> Result<()> {
+    use midstate::core::bonded_pow as bp;
+    let book_file = midstate::wallet::bonds::book_path(path);
+    let book = midstate::wallet::bonds::read_book(&book_file)?;
+    if book.is_empty() {
+        println!("No bonds in {}.", book_file.display());
+        println!("A bond made elsewhere registers with `wallet bond-register --salt ...` and its other terms.");
+        return Ok(());
+    }
+    let client = reqwest::Client::new();
+    let base = format!("http://{}:{}", rpc_host, rpc_port);
+    for b in &book {
+        let id = b.coin_id();
+        let listed = bp::LEGACY_BONDS.binary_search_by(|l| l.coin_id.cmp(&id)).is_ok();
+        let status = match client.get(format!("{base}/bond/{}", hex::encode(id))).send().await {
+            Ok(r) if r.status().is_success() => {
+                let v: serde_json::Value = r.json().await.unwrap_or_default();
+                if v["record"].is_null() {
+                    "registration queued".to_string()
+                } else {
+                    let rec = &v["record"];
+                    format!(
+                        "registered; {} blocks in the window of {} it covers{}{}",
+                        rec["window_blocks"],
+                        rec["capacity"],
+                        if rec["can_mine"].as_bool() == Some(true) { "; mining" } else { "" },
+                        if rec["payout"].is_string() { "; royalty paid" } else { "" }
+                    )
+                }
+            }
+            Ok(_) => "not registered".to_string(),
+            Err(e) => format!("node unreachable: {e}"),
+        };
+        println!("{}  {}", hex::encode(id), if b.label.is_empty() { "" } else { &b.label });
+        println!(
+            "    {} units, unlocks at {}, owner key {} ({}){}",
+            b.value,
+            b.bonded_until,
+            &hex::encode(b.owner_pk)[..16],
+            b.owner,
+            if listed { ", on the legacy list" } else { "" }
+        );
+        println!("    {status}");
+    }
+    Ok(())
+}
+
+fn bond_key_command(action: BondKeyAction) -> Result<()> {
+    match action {
+        BondKeyAction::New { out, height } => {
+            if !(1..=midstate::core::mss::MAX_HEIGHT).contains(&height) {
+                anyhow::bail!("height must be 1 to {}", midstate::core::mss::MAX_HEIGHT);
+            }
+            println!("Generating a mining key of {} signatures (height {height}); this can take a few minutes...", 1u64 << height);
+            let key = midstate::bond_node::BondKey::create(&out, height)?;
+            println!("Mining key written to {}", out.display());
+            println!("  Root: {}", hex::encode(key.root()));
+            println!("Delegate bonds to this root (`wallet bond-register --mining-root`, `wallet bond-delegate`),");
+            println!("then run the node with `--bond-key {}`. Never run two nodes with one key file.", out.display());
+        }
+        BondKeyAction::Show { path } => {
+            let info = midstate::bond_node::peek_key(&path)?;
+            match info.root {
+                Some(r) => println!("Root:      {}", hex::encode(r)),
+                None => println!("Root:      (not recorded; the node writes it when it loads the key)"),
+            }
+            println!("Height:    {}", info.height);
+            println!("Used:      {} of {}", info.next_leaf, 1u64 << info.height);
+            println!("Remaining: {}", info.remaining());
+        }
+    }
+    Ok(())
+}
+
+async fn bonds_status(bond: Option<String>, rpc_port: u16, rpc_host: String) -> Result<()> {
+    let client = reqwest::Client::new();
+    let base = format!("http://{}:{}", rpc_host, rpc_port);
+    if let Some(b) = bond {
+        let id = hex32_arg(&b, "--bond")?;
+        let v = rpc_json(client.get(format!("{base}/bond/{}", hex::encode(id)))).await?;
+        println!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(());
+    }
+    let p = rpc_json(client.get(format!("{base}/bond_params"))).await?;
+    println!("Bonded PoW at height {}", p["height"]);
+    println!("  Registration from:  {}", p["register_height"]);
+    println!("  Taper:              {} to {}", p["taper_height"], p["full_height"]);
+    println!("  Capital ratio:      {} ppm (ramp ends at {})", p["phi_ppm"], p["phi_ramp_end"]);
+    println!("  Quota price:        {} units per block of quota per window of {}", p["quota_price"], p["window"]);
+    println!("  Smallest bond:      {} units", p["min_bond_value"]);
+    println!("  Reward:             {} scheduled, {} unbonded", p["scheduled_reward"], p["unbonded_reward"]);
+    println!("  Registered bonds:   {}", p["registered"]);
+    println!("  Legacy list:        {} bonds, royalty from {}", p["legacy_bonds"], p["royalty_from"]);
+    println!("  Never issued:       {} units", p["never_issued"].as_str().unwrap_or("0"));
+    if let Some(r) = p["mining_root"].as_str() {
+        println!("  This node mines:    with key {r}");
+    }
+    Ok(())
+}
+
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
 async fn check_coin_rpc(client: &reqwest::Client, rpc_port: u16, rpc_host: &str, coin_hex: &str) -> Result<bool> {
@@ -6119,6 +6613,7 @@ pub async fn run_node(
     prune: bool,
     rich_list: bool,
     license_wallet_cli: Option<PathBuf>,
+    bond_key: Option<PathBuf>,
 ) -> Result<()> {
 
     // --- Configure Rayon Global Thread Pool for Verification ---
@@ -6211,6 +6706,12 @@ pub async fn run_node(
     }
 
     node.set_experimental(config.experimental);
+
+    // Bonded PoW: the operator asked to sign bonded blocks, so a key that
+    // does not load stops the node rather than mining unbonded in silence.
+    if let Some(path) = bond_key {
+        node.set_bond_key(&path)?;
+    }
 
     // Optional, so a failure here is reported and the node runs without it.
     if rich_list || config.rich_list {

@@ -33,6 +33,8 @@ import { addressChecksumOk } from './format.js';
 import { maxSendable } from './spend.js';
 import { Messenger, newBook } from './messages.js';
 import { merge as mergeRoom, checkOut as checkRoomOut } from './room.js';
+import { registerDigest, delegateDigest, registerOp, delegateOp, parseRoot, eligibleUntil, midstateStatus } from './bondedpow.js';
+import { nodeNextLeaf, reconciledLeaf } from './mssleaf.js';
 import init, { WebWallet, generate_phrase, compute_coin_id_hex, compute_commitment_hex, decrypt_cli_wallet, mine_commitment_pow, blake3_hash_hex, build_multisig_2of2_address, build_channel_state, build_channel_reveal, verify_mss_sig_wasm, mine_chat_pow_v2_wasm, build_htlc_bytecode_hex, build_covenant_htlc_bytecode_hex, build_limit_order_covenant_bytecode_hex, compute_p2pk_address_hex, qbolt_channel_address, qbolt_channel_bytecode_hex, qbolt_build_state, qbolt_build_refund_state, qbolt_build_close_reveal, qbolt_build_refund_reveal, qbolt_build_legacy_close_state, qbolt_build_legacy_close_reveal, address_to_checksummed_hex } from './pkg/wasm_wallet.js';
 // Sealed messages' functions, looked up when used: a build of the
 // WebAssembly without them leaves messages off rather than the wallet broken.
@@ -896,9 +898,13 @@ async function reconcileMssLeavesWithNode() {
         if (!pk) continue;
         try {
             const st = await rpc.getMssState(pk);
-            if (st && Number.isFinite(st.next_index) && st.next_index > (mss.next_leaf || 0)) {
-                self.postMessage({ type: 'LOG', payload: `Reconciled MSS leaf for ${addrHex.substring(0, 12)}…: ${mss.next_leaf || 0} → ${st.next_index} (chain/mempool witnessed more).` });
-                mss.next_leaf = st.next_index;
+            let seen = null;
+            try { seen = nodeNextLeaf(st, mss.height); }
+            catch (e) { self.postMessage({ type: 'LOG', payload: `Ignored the node's MSS index for ${addrHex.substring(0, 12)}…: ${e.message}` }); }
+            const next = reconciledLeaf(mss.next_leaf || 0, seen, mss.height);
+            if (next > (mss.next_leaf || 0)) {
+                self.postMessage({ type: 'LOG', payload: `Reconciled MSS leaf for ${addrHex.substring(0, 12)}…: ${mss.next_leaf || 0} → ${next} (chain/mempool witnessed more).` });
+                mss.next_leaf = next;
                 wallet.set_mss_leaf_index(addrHex, mss.next_leaf);
                 await idbPut(`mss_${addrHex}`, wallet.export_mss_bytes(addrHex));
             }
@@ -941,39 +947,61 @@ async function reconcileMssLeavesWithNode() {
 async function signMssAndSync(pkHex, commitmentHex) {
     const addrHex = compute_p2pk_address_hex(pkHex);
     const rec = wState.mssAddrs[addrHex];
+
+    // 1. The node's view, strictly: no answer, no signature. Falling back to
+    //    the local counter offline re-signed used leaves after a restore or on
+    //    a second device, which is exactly what this check exists to stop.
+    const st = await mssStateStrict(pkHex);
+
     if (!rec) {
-        // No local metadata for this key — sign without leaf bookkeeping we
-        // can't do safely, rather than silently guessing a leaf.
-        return wallet.sign_mss_hex(pkHex, commitmentHex);
+        // No local metadata for this key: we cannot see the WASM tree's
+        // counter to take the larger of it and the node's, and setting it
+        // could move it back. Sign with the tree's own counter, then persist
+        // the tree so that counter survives a reload.
+        nodeNextLeaf(st, 0);   // still refuse an impossible answer
+        const sigHex = wallet.sign_mss_hex(pkHex, commitmentHex);
+        try { await idbPut(`mss_${addrHex}`, wallet.export_mss_bytes(addrHex)); } catch (_) {}
+        return sigHex;
     }
 
-    // 1. Reconcile against the node (authoritative: scans chain AND mempool).
-    let authoritative = rec.next_leaf || 0;
-    try {
-        const st = await rpc.getMssState(pkHex);
-        if (st && Number.isFinite(st.next_index)) {
-            authoritative = Math.max(authoritative, st.next_index);
-        }
-    } catch (_) { /* offline / flake → fall back to the local counter */ }
+    // 2. Reconcile: the larger of our count and the node's, plus a margin
+    //    when the key looks restored (see `reconciledLeaf`).
+    const local = rec.next_leaf || 0;
+    const authoritative = reconciledLeaf(local, nodeNextLeaf(st, rec.height), rec.height);
 
-    // 2. Pin BOTH counters to the reconciled value before signing.
+    // 3. Pin BOTH counters to the reconciled value before signing.
     if (authoritative !== rec.next_leaf) {
         rec.next_leaf = authoritative;
     }
     wallet.set_mss_leaf_index(addrHex, rec.next_leaf);
 
-    // 3. Capacity guard (the WASM signer would throw, but check with a clear msg).
+    // 4. Capacity guard (the WASM signer would throw, but check with a clear msg).
     if (rec.height && rec.next_leaf >= (1 << rec.height)) {
         throw new Error(`MSS key exhausted: all ${1 << rec.height} one-time signatures for ${addrHex.substring(0, 12)}… are used. Generate a new receiving address.`);
     }
 
-    // 4. Sign (advances the WASM counter internally) and persist atomically.
+    // 5. Sign (advances the WASM counter internally) and persist atomically.
     const sigHex = wallet.sign_mss_hex(pkHex, commitmentHex);
     rec.next_leaf++;
     await idbPut(`mss_${addrHex}`, wallet.export_mss_bytes(addrHex));
     await saveState();
     return sigHex;
 }
+
+/** The node's getMssState answer, retried briefly; throws if it never comes.
+ *  Every MSS signature waits on it (audit H3). */
+async function mssStateStrict(pkHex) {
+    const BACKOFF_MS = [0, 1000, 3000];
+    let lastErr = null;
+    for (const wait of BACKOFF_MS) {
+        if (wait) await new Promise(r => setTimeout(r, wait));
+        try { return await rpc.getMssState(pkHex); }
+        catch (e) { lastErr = e; }
+    }
+    throw new Error("Safety Check Failed: could not ask the node which signatures this key has made " +
+        `(${(lastErr && lastErr.message) || lastErr}). Nothing was signed — safe to retry.`);
+}
+
 
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -1145,11 +1173,8 @@ async function sealedPrepare(publicHex, hashHex, asName) {
     const addr = compute_p2pk_address_hex(asName.identity);
     const rec = wState.mssAddrs[addr];
     if (!rec) throw new Error('The identity key of the name you write as is not in this wallet.');
-    let leaf = rec.next_leaf || 0;
-    try {
-        const st = await rpc.getMssState(asName.identity);
-        if (st && Number.isFinite(st.next_index)) leaf = Math.max(leaf, st.next_index);
-    } catch (_) { /* offline: this wallet's own count */ }
+    // Strict and validated, as every MSS signature is (signMssAndSync).
+    const leaf = reconciledLeaf(rec.next_leaf || 0, nodeNextLeaf(await mssStateStrict(asName.identity), rec.height), rec.height);
     if (rec.height && leaf >= (1 << rec.height)) throw new Error('The identity key has no signatures left. Make a new address and point your name at it.');
     rec.next_leaf = leaf;
     wallet.set_mss_leaf_index(addr, leaf);
@@ -1450,11 +1475,8 @@ async function signControl(address, commitmentHex) {
     const rec = wState.nameKeys && wState.nameKeys[address];
     if (!rec) throw new NameStop('The key that holds the name is not in this wallet.');
     await loadControlTree(address);
-    let leaf = rec.next_leaf || 0;
-    try {
-        const st = await rpc.getMssState(rec.pk);
-        if (st && Number.isFinite(st.next_index)) leaf = Math.max(leaf, st.next_index);
-    } catch (_) { /* offline: this wallet's own count */ }
+    // Strict and validated, as every MSS signature is (signMssAndSync).
+    const leaf = reconciledLeaf(rec.next_leaf || 0, nodeNextLeaf(await mssStateStrict(rec.pk), rec.height), rec.height);
     if (leaf >= 2 ** rec.height) throw new NameStop('The key that holds the name has no signatures left.');
     rec.next_leaf = leaf + 1;
     await saveState();
@@ -1691,6 +1713,11 @@ const rpc = {
     checkCoin:      (coin)       => rpcCall('checkCoin', { coinHex: coin }),
     sendChat:       (words, replyTo, attachments) => rpcCall('sendChat', { words, replyTo, attachments }),
     getChat:        ()           => rpcCall('getChat'),
+    // Bonded proof of work (rpc/bonds.rs): always over HTTPS.
+    bondParams:     ()           => rpcCall('getBondParams'),
+    bond:           (id)         => rpcCall('getBond', { id }),
+    legacyBond:     (id)         => rpcCall('getLegacyBond', { id }),
+    submitBondOp:   (op)         => rpcCall('submitBondOp', { op }),
     submitChat:     (sender, timestamp, nonce, replyTo, words, attachments) => rpcCall('submitChat', { sender, timestamp, nonce, replyTo, words, attachments }),
     
     /**
@@ -2035,7 +2062,9 @@ async function sendRevealWithMssLeafRetry(prebuiltPayload, ctxStrOrObj, commitme
                 const pk = wallet.get_mss_pubkey(addr);
                 if (pk) {
                     const st = await rpc.getMssState(pk);
-                    if (st && (st.next_index + STEP) > useLeaf) useLeaf = st.next_index + STEP;
+                    const rec = wState.mssAddrs[addr];
+                    const seen = nodeNextLeaf(st, rec && rec.height);   // throws on an impossible answer
+                    if (seen !== null && (seen + STEP) > useLeaf) useLeaf = seen + STEP;
                 }
             } catch (e) { /* keep the local step-forward */ }
             // Re-tag this address's inputs (one leaf per address per tx) and advance
@@ -5193,6 +5222,18 @@ else if (type === 'L2_OPEN_CHANNEL') {
                 self.postMessage({ type: 'REFRESH_DASHBOARD', payload: buildDashboardPayload() });
             }
         }
+        else if (type === 'BOND_MS_REGISTER' || type === 'BOND_MS_DELEGATE') {
+            try {
+                const text = type === 'BOND_MS_REGISTER'
+                    ? await performMidstateRegister(payload || {})
+                    : await performMidstateDelegate(payload || {});
+                self.postMessage({ type: 'BOND_DONE', payload: { text } });
+            } catch (err) {
+                self.postMessage({ type: 'BOND_ERROR', payload: { error: (err && err.message) || String(err) } });
+            } finally {
+                self.postMessage({ type: 'BONDS', payload: bondsPayload() });
+            }
+        }
         else if (type === 'BOND_IMPORT' || type === 'BOND_REMOVE') {
             try {
                 const text = type === 'BOND_IMPORT' ? await performBondImport(payload || {}) : (await performBondRemove(payload || {}), "Bond forgotten.");
@@ -6826,16 +6867,16 @@ async function verifyMssSafetyIndices(onProgress) {
                 `(Could not verify MSS key state after ${ATTEMPTS} attempts: ` +
                 `${(lastErr && lastErr.message) || lastErr}. Nothing was broadcast \u2014 safe to retry.)`);
         }
-        if (mssState && Number.isFinite(mssState.next_index) && mssState.next_index > mss.next_leaf) {
-            // Forward-only reconcile to exactly the node's high-water mark. The
-            // old code added +20 as a fudge against counter races, but that
-            // silently burned 20 one-time leaves PER send — exhausting a 1024-leaf
-            // tree in ~50 sends and forcing constant new-address generation. The
-            // node's next_index already accounts for chain + mempool, so matching
-            // it exactly is both correct and leaf-frugal. sendRevealWithMssLeafRetry
-            // still handles the rare genuine race by re-signing on an explicit
-            // "already spent" rejection.
-            mss.next_leaf = mssState.next_index;
+        // Validated: an impossible answer aborts the send (see nodeNextLeaf).
+        // The node's next_index covers chain + mempool, so in steady use
+        // matching it exactly is both correct and leaf-frugal (an earlier +20
+        // per send exhausted 1024-leaf trees in ~50 sends);
+        // sendRevealWithMssLeafRetry handles a genuine race by re-signing on an
+        // explicit "already spent" rejection. A restored key gets a margin
+        // (reconciledLeaf).
+        const next = reconciledLeaf(mss.next_leaf || 0, nodeNextLeaf(mssState, mss.height), mss.height);
+        if (next > (mss.next_leaf || 0)) {
+            mss.next_leaf = next;
             self.postMessage({ type: 'LOG', payload: `Reconciled MSS index to the network's high-water mark (${mss.next_leaf}).` });
         }
         wallet.set_mss_leaf_index(addr, mss.next_leaf);
@@ -7511,6 +7552,137 @@ async function refreshBondStatus() {
         } catch (_) { /* keep the last answer */ }
     }
     if (dirty) await saveState();
+    await refreshMidstateStatus();
+}
+
+// ── Midstate's bonded proof of work ─────────────────────────────────────
+//
+// Apart from midwimble's registration: a bond registered with Midstate and
+// delegated to a mining key (a pool's, or the owner's own node's) lets that
+// key keep the full subsidy of the blocks it authorizes once the taper
+// starts, and a bond on the legacy list is paid a royalty. The bond's owner
+// key signs the registration and each delegation (bondedpow.js says what),
+// and the node relays them. Same rules as the desktop wallet and the CLI.
+
+/** The node's /bond_params, and each bond's Midstate status, by coin id. */
+let msParams = null;
+const msStatus = new Map();
+/** Legacy list membership never changes for a coin: asked once. */
+const msListed = new Map();
+
+/** Signatures a bond's owner key has left, by this wallet's record and the network's. */
+async function ownerLeft(b) {
+    let used = b.ownerNextLeaf || 0;
+    let height = BOND_OWNER_HEIGHT;
+    if (b.owner === 'wallet') {
+        const addr = Object.keys(wState.mssAddrs).find(a => wallet.get_mss_pubkey(a) === b.ownerPk);
+        const rec = addr && wState.mssAddrs[addr];
+        if (!rec) return 0;
+        height = rec.height || BOND_OWNER_HEIGHT;
+        used = Math.max(used, rec.next_leaf || 0);
+    }
+    try {
+        const seen = nodeNextLeaf(await rpc.getMssState(b.ownerPk), height);
+        if (seen !== null) used = Math.max(used, seen);
+    } catch (_) { /* a display count: the local record still guards reuse */ }
+    return Math.max(0, 2 ** height - used);
+}
+
+async function refreshMidstateStatus() {
+    try { msParams = await rpc.bondParams(); } catch (_) { return; }
+    if (!msParams || msParams.height < msParams.register_height) { msStatus.clear(); return; }
+    for (const b of wState.bonds || []) {
+        try {
+            if (!msListed.has(b.coinId)) {
+                let listed = false;
+                try { listed = !!(await rpc.legacyBond(b.coinId)); } catch (_) { listed = false; }
+                msListed.set(b.coinId, listed);
+            }
+            let info = null;
+            try { info = await rpc.bond(b.coinId); } catch (_) { info = null; }
+            const left = b.owner === 'rented' ? 0 : await ownerLeft(b);
+            const st = midstateStatus({ p: msParams, bond: { value: b.value, until: b.until }, info, live: !!b.live, listed: msListed.get(b.coinId), left });
+            if (st.record && st.record.payout) {
+                const payout = st.record.payout;
+                const held = Object.values(wState.utxos || {}).filter(u => normalizeHex(u.address) === payout);
+                st.royaltyCoins = held.length;
+                st.royaltyValue = held.reduce((s, u) => s + Number(u.value), 0);
+            }
+            msStatus.set(b.coinId, { ...st, left });
+        } catch (_) { /* keep the last answer */ }
+    }
+}
+
+/** Sign `msgHex` with a bond's owner key, keeping its last leaf for the unbond. */
+async function signBondOp(b, msgHex) {
+    if (b.owner === 'wallet') return await signMssAndSync(b.ownerPk, msgHex);
+    const left = await ownerLeft(b);
+    if (left < 2) throw new Error("The bond's owner key has one signature left, kept for the unbond.");
+    return await signBondOwner(b, msgHex);
+}
+
+/** Register bond `id` with Midstate, delegated to `root` (hex) or to nobody. */
+async function performMidstateRegister({ id, root }) {
+    const b = bondFind(id);
+    if (!b) throw new Error("No such bond in this wallet.");
+    const p = await rpc.bondParams();
+    if (p.height < p.register_height) throw new Error(`Bonds register with Midstate from block ${p.register_height}.`);
+    const st = await rpc.checkCoin(b.coinId);
+    if (!(st && st.exists)) throw new Error("The bond's coin is not on chain: it is still being locked, or it has been spent.");
+    let info = null;
+    try { info = await rpc.bond(b.coinId); } catch (_) { info = null; }
+    if (info) throw new Error("This bond is registered with Midstate already, or its registration waits for a block.");
+    const left = await ownerLeft(b);
+    const status = midstateStatus({ p, bond: { value: b.value, until: b.until }, info: null, live: true, listed: false, left });
+    if (!status.canRegister) throw new Error(status.note || "This bond cannot register now.");
+    const miningRoot = root ? parseRoot(root) : null;
+    const delegateUntil = miningRoot ? eligibleUntil(b.until, p.margin) : 0;
+    let listed = false;
+    try { listed = !!(await rpc.legacyBond(b.coinId)); } catch (_) { listed = false; }
+    msListed.set(b.coinId, listed);
+    let payout = null;
+    if (listed) {
+        // Royalties arrive many times: a reusable address of this wallet's.
+        const mss = Object.keys(wState.mssAddrs);
+        if (!mss.length) throw new Error("This wallet has no reusable address for the bond's royalties. Make one on the Receive page first.");
+        payout = normalizeHex(mss[mss.length - 1]);
+    }
+    const msg = registerDigest(blake3_hash_hex, { coinId: b.coinId, miningRoot, delegateUntil, payout });
+    const sig = await signBondOp(b, msg);
+    const op = registerOp({
+        identifier: b.miningKey, unlockHeight: b.until, ownerPk: b.ownerPk, value: b.value, salt: b.salt,
+        miningRoot, delegateUntil, payout, ownerSig: sig,
+    });
+    const r = await rpc.submitBondOp(op);
+    if (!r || !r.ok) throw new Error(`The node refused the registration: ${(r && r.body) || 'no answer'}`);
+    await refreshMidstateStatus();
+    return (miningRoot ? `Registration sent: mining key ${miningRoot.slice(0, 12)}… mines with the bond from ${p.window} blocks after it lands.` : 'Registration sent, with no miner.')
+        + (payout ? ` Its royalties go to ${address_to_checksummed_hex(payout)}.` : '');
+}
+
+/** Delegate registered bond `id` to `root` (hex), or to nobody. */
+async function performMidstateDelegate({ id, root }) {
+    const b = bondFind(id);
+    if (!b) throw new Error("No such bond in this wallet.");
+    const p = await rpc.bondParams();
+    let info = null;
+    try { info = await rpc.bond(b.coinId); } catch (_) { info = null; }
+    const record = info && info.record;
+    if (!record) throw new Error("This bond is not registered with Midstate yet.");
+    if (p.height >= record.eligible_until) throw new Error(`This bond can no longer mine: its eligibility ended at block ${record.eligible_until}.`);
+    const miningRoot = root ? parseRoot(root) : null;
+    // The next sequence after the record's and any delegation already queued.
+    const queued = (info.queued || []).map(op => op && op.Delegate && Number(op.Delegate.seq)).filter(Number.isFinite);
+    const seq = Math.max(Number(record.delegate_seq) || 0, ...queued) + 1;
+    const delegateUntil = miningRoot ? record.eligible_until : 0;
+    const msg = delegateDigest(blake3_hash_hex, { bondId: b.coinId, seq, miningRoot, delegateUntil });
+    const sig = await signBondOp(b, msg);
+    const r = await rpc.submitBondOp(delegateOp({ bondId: b.coinId, seq, miningRoot, delegateUntil, ownerSig: sig }));
+    if (!r || !r.ok) throw new Error(`The node refused the delegation: ${(r && r.body) || 'no answer'}`);
+    await refreshMidstateStatus();
+    return miningRoot
+        ? `Delegation sent: mining key ${miningRoot.slice(0, 12)}… mines with the bond from the block after it lands.`
+        : 'Delegation sent: the bond stops mining from the block after it lands.';
 }
 
 function bondStatus(b) {
@@ -7543,8 +7715,14 @@ function bondsPayload() {
                 registerCmd: `midwimble bond register --file bond.json --owner-pk ${b.ownerPk} --until ${b.until} `
                     + `--value ${b.value} --salt ${b.salt} --midstate-rpc <your midstate node, e.g. 127.0.0.1:8545>`,
                 exportLine: `${scriptHex} ${b.value} ${b.salt}`,
+                midstate: msStatus.get(b.coinId) || null,
             };
         }),
+        midstate: msParams ? {
+            height: msParams.height, registerHeight: msParams.register_height, taperHeight: msParams.taper_height,
+            fullHeight: msParams.full_height, minBond: msParams.min_bond_value, quotaPrice: msParams.quota_price,
+            window: msParams.window, scheduled: msParams.scheduled_reward, unbonded: msParams.unbonded_reward,
+        } : null,
     };
 }
 
@@ -7651,11 +7829,8 @@ async function signBondOwner(b, commitmentHex) {
     const owner = deriveBondOwner(b.miningKey, b.until);
     if (normalizeHex(owner.pk) !== b.ownerPk) throw new Error("This wallet's recovery phrase does not hold the bond's owner key.");
     const address = owner.address;
-    let leaf = b.ownerNextLeaf || 0;
-    try {
-        const st = await rpc.getMssState(b.ownerPk);
-        if (st && Number.isFinite(st.next_index)) leaf = Math.max(leaf, st.next_index);
-    } catch (_) { /* offline: the local record still guards reuse */ }
+    // Strict and validated, as every MSS signature is (signMssAndSync).
+    const leaf = Math.max(b.ownerNextLeaf || 0, nodeNextLeaf(await mssStateStrict(b.ownerPk), BOND_OWNER_HEIGHT) || 0);
     if (leaf >= (1 << BOND_OWNER_HEIGHT)) throw new Error("The bond's owner key has no signatures left.");
     wallet.set_mss_leaf_index(address, leaf);
     const sig = wallet.sign_mss_hex(b.ownerPk, commitmentHex);

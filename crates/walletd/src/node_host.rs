@@ -40,6 +40,9 @@ pub struct NodeConfig {
     /// Retain only recent blocks. Default false (archival) — flipping this
     /// takes effect on restart, matching node behavior.
     pub prune: bool,
+    /// Bonded PoW: the mining key file the node signs bonded blocks with
+    /// (`crate::mining_key::current`). None, or a missing file: no key yet.
+    pub bond_key: Option<PathBuf>,
 }
 
 impl Default for NodeConfig {
@@ -50,6 +53,7 @@ impl Default for NodeConfig {
             bootstrap: Vec::new(),
             rpc_port: Some(8545),
             prune: false,
+            bond_key: None,
         }
     }
 }
@@ -78,6 +82,7 @@ pub async fn start_node(cfg: NodeConfig) -> Result<NodeHandle> {
     let data_dir = cfg.data_dir.clone();
     let rpc_port = cfg.rpc_port;
     let prune = cfg.prune;
+    let bond_key = cfg.bond_key.clone();
 
     std::thread::Builder::new()
         .name("midstate-node".into())
@@ -97,7 +102,7 @@ pub async fn start_node(cfg: NodeConfig) -> Result<NodeHandle> {
             rt.block_on(async move {
                 // Created on this thread so every internal resource belongs
                 // to this runtime.
-                let node = match Node::new(
+                let mut node = match Node::new(
                     data_dir,
                     None, // never mine from the desktop app
                     listen_addr,
@@ -115,6 +120,12 @@ pub async fn start_node(cfg: NodeConfig) -> Result<NodeHandle> {
                         return;
                     }
                 };
+
+                if let Some(path) = bond_key.as_deref().filter(|p| p.is_file()) {
+                    if let Err(e) = node.set_bond_key(path) {
+                        tracing::warn!("bonded mining key {} not loaded: {e:#}", path.display());
+                    }
+                }
 
                 let (handle, cmd_rx) = node.create_handle();
 

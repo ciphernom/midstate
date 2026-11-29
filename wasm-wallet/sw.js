@@ -11,7 +11,7 @@
 // changed (08-05, 08-16, 08-27 and since), so returning users never received
 // those changes. The deploy workflow now stamps the commit hash over this value
 // on every deploy; the literal here only matters when serving the repo directly.
-const CACHE_NAME = 'midstate-wallet-v103';
+const CACHE_NAME = 'midstate-wallet-v104';
 
 const ASSETS = [
   'index.html',
@@ -34,6 +34,9 @@ const ASSETS = [
   'wallet.css',
   'icon-192.png',
   'worker.js',
+  // What worker.js imports.
+  'bondedpow.js',
+  'mssleaf.js',
   'miner.js',
   // The mining kernel, fetched at runtime by gpu_miner.js. Precached because a
   // 404 here silently downgrades every GPU-capable browser to the CPU path.

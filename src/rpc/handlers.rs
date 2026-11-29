@@ -29,7 +29,10 @@ pub async fn get_mss_state(State(node): State<AppState>, Json(req): Json<GetMssS
     let chain_max = node.storage.query_mss_leaf_index(&master_pk).unwrap_or(0);  
     let (_, mempool_txs) = node.get_mempool_info().await;
     let mempool_max = crate::node::scan_txs_for_mss_index(&mempool_txs, &master_pk);
-    Ok(Json(GetMssStateResponse { next_index: chain_max.max(mempool_max) }))
+    // Bonded PoW: queued registrations and delegations sign with owner keys.
+    let queued: Vec<Transaction> = node.bond_ops().await.into_iter().map(Transaction::Bond).collect();
+    let queued_max = crate::node::scan_txs_for_mss_index(&queued, &master_pk);
+    Ok(Json(GetMssStateResponse { next_index: chain_max.max(mempool_max).max(queued_max) }))
 }
 
 pub async fn get_state(State(node): State<AppState>) -> Json<GetStateResponse> {
@@ -37,8 +40,9 @@ pub async fn get_state(State(node): State<AppState>) -> Json<GetStateResponse> {
     let safe_depth = node.get_safe_depth().await;
     // What the mempool asks of a commit now (`commit_transaction` below and
     // the node's own admission): it counts the commits waiting in it, not
-    // every commitment the chain holds.
-    let required_pow = crate::mempool::Mempool::calculate_required_pow(node.pending_commits().await);
+    // every commitment the chain holds, and a full pool needs one bit more
+    // than its weakest commit.
+    let required_pow = node.required_commit_pow();
      let webrtc_addrs = node.get_webrtc_addrs().await
     .into_iter()
     .filter(|addr| {
@@ -82,9 +86,7 @@ pub async fn commit_transaction(
     let commitment = parse_hex32(&req.commitment, "commitment")?;
 
     // Verify the client's PoW meets the current dynamic threshold
-    let (_, txs) = node.get_mempool_info().await;
-    let pending_commits = txs.iter().filter(|t| matches!(t, Transaction::Commit { .. })).count();
-    let required_pow = crate::mempool::Mempool::calculate_required_pow(pending_commits);
+    let required_pow = node.required_commit_pow();
 
     let state = node.get_state().await;
     let actual_zeros = match crate::core::transaction::evaluate_commit_pow(&commitment, req.spam_nonce, &state) {
@@ -315,6 +317,12 @@ pub async fn get_mempool(State(node): State<AppState>) -> Json<GetMempoolRespons
                 // The commit queue is priority-sorted by achieved PoW; expose it
                 // so the explorer can show each commit against required_pow.
                 pow_zeros: crate::core::transaction::evaluate_commit_pow(commitment, *spam_nonce, &state).ok(),
+                ..Default::default()
+            },
+            Transaction::Bond(b) => TransactionInfo {
+                commitment: Some(hex::encode(crate::core::bonds::commit_hash(b))),
+                tx_type: Some("bond".into()),
+                age_secs,
                 ..Default::default()
             },
             Transaction::Reveal { inputs, outputs, salt, .. }
@@ -702,6 +710,35 @@ fn snapshot_to_response(s: crate::mix::MixStatusSnapshot) -> MixStatusResponse {
 
 /// Return a batch with witnesses stripped (they're ~40KB each and useless
 /// for display). Keeps the explorer snappy.
+/// Replace a batch's witnesses and signatures, in its JSON, with what they
+/// were: `/batch` serves blocks to read, not to verify.
+pub(crate) fn strip_batch_witnesses(val: &mut serde_json::Value) {
+    let Some(txs) = val.get_mut("transactions").and_then(|v| v.as_array_mut()) else {
+        return;
+    };
+    for tx in txs {
+        if let Some(reveal) = tx.get_mut("Reveal") {
+            if let Some(witnesses) = reveal.get_mut("witnesses") {
+                let count = witnesses.as_array().map(|a| a.len()).unwrap_or(0);
+                *witnesses = serde_json::json!(format!("{} witness(es) stripped", count));
+            }
+        } else if let Some(consolidate) = tx.get_mut("Consolidate") {
+            if let Some(witness) = consolidate.get_mut("witness") {
+                *witness = serde_json::json!("1 witness stripped");
+            }
+        } else if let Some(bond) = tx.get_mut("Bond") {
+            // Bonded PoW: every block's seal carries an MSS signature, and
+            // registrations and delegations their owner's.
+            for (kind, field) in [("Seal", "sig"), ("Register", "owner_sig"), ("Delegate", "owner_sig")] {
+                if let Some(sig) = bond.get_mut(kind).and_then(|op| op.get_mut(field)) {
+                    let bytes = sig.as_array().map(|a| a.len()).unwrap_or(0);
+                    *sig = serde_json::json!(format!("{} bytes stripped", bytes));
+                }
+            }
+        }
+    }
+}
+
 pub async fn get_batch(
     State(node): State<AppState>,
     axum::extract::Path(height): axum::extract::Path<u64>,
@@ -715,22 +752,7 @@ pub async fn get_batch(
     // Serialize to JSON, then strip the witness arrays to save bandwidth
     let mut val = serde_json::to_value(&batch)
         .map_err(|e| ErrorResponse { error: e.to_string() })?;
-
-    // Strip witnesses from each Reveal transaction
-    if let Some(txs) = val.get_mut("transactions").and_then(|v| v.as_array_mut()) {
-        for tx in txs {
-            if let Some(reveal) = tx.get_mut("Reveal") {
-                if let Some(witnesses) = reveal.get_mut("witnesses") {
-                    let count = witnesses.as_array().map(|a| a.len()).unwrap_or(0);
-                    *witnesses = serde_json::json!(format!("{} witness(es) stripped", count));
-                }
-            } else if let Some(consolidate) = tx.get_mut("Consolidate") {
-                if let Some(witness) = consolidate.get_mut("witness") {
-                    *witness = serde_json::json!("1 witness stripped");
-                }
-            }
-        }
-    }
+    strip_batch_witnesses(&mut val);
 
     // Inject height into the response
     val.as_object_mut().map(|o| o.insert("height".to_string(), serde_json::json!(height)));
@@ -1070,6 +1092,22 @@ pub async fn search(
                                 });
                             }
                         }
+                    }
+                }
+                Transaction::Bond(b) => {
+                    use crate::core::bonds::BondTx;
+                    let (bond, what) = match b {
+                        BondTx::Register { opening, .. } => (Some(opening.coin_id()), "Bond registered"),
+                        BondTx::Delegate { bond_id, .. } => (Some(*bond_id), "Bond delegation changed"),
+                        BondTx::Seal { mine, .. } => (mine.map(|m| m.bond_id), "Block mined with this bond"),
+                    };
+                    if bond == Some(query) {
+                        results.push(SearchResult {
+                            result_type: "bond".into(),
+                            height,
+                            tx_index: Some(i),
+                            detail: what.into(),
+                        });
                     }
                 }
             }
@@ -1840,8 +1878,14 @@ pub async fn block_template(
 ) -> Result<Json<crate::rpc::types::BlockTemplateResponse>, ErrorResponse> {
     let state = node.get_state().await;
     let (_, txs) = node.get_mempool_info().await;
+    let bond_ops = node.bond_ops().await;
+    let bond_ctx = crate::bond_node::TemplateBonds {
+        ops: &bond_ops,
+        mining_root: node.mining_root().await,
+        legacy: crate::core::bonded_pow::LEGACY_BONDS,
+    };
     
-    match crate::node::build_block_template_inner(&state, txs, &req) {
+    match crate::node::build_block_template_inner(&state, txs, &req, bond_ctx) {
         Ok(resp) => Ok(Json(resp)),
         Err(crate::node::BlockTemplateError::InvalidCoinbase(msg)) => {
             Err(ErrorResponse { error: msg.into() })
@@ -2115,11 +2159,18 @@ async fn supply_report(node: &NodeHandle) -> SupplyResponse {
     let meta = balance_index::meta(node.storage.db()).ok().flatten();
     let index = index_status(node, meta.as_ref());
     let current = meta.filter(|_| index.status == "ready");
-    let blocks = match &current {
-        Some(m) => m.next,
-        None => node.get_state().await.height,
+    // Bonded PoW: what the schedule allowed and blocks did not issue. The
+    // index counts it block by block; without the index, the tip state's
+    // counter says the same for the tip.
+    let (blocks, never_issued) = match &current {
+        Some(m) => (m.next, m.unissued),
+        None => {
+            let state = node.get_state().await;
+            (state.height, state.bonds.never_issued.min(u64::MAX as u128) as u64)
+        }
     };
-    let issued = crate::core::cumulative_reward(blocks);
+    let scheduled = crate::core::cumulative_reward(blocks);
+    let issued = scheduled.saturating_sub(never_issued);
     let burned_genesis = if blocks > 0 { genesis_burn() } else { 0 };
     let burned_data = current.as_ref().map(|m| m.burned);
     let burned = burned_data.map(|d| d.saturating_add(burned_genesis));
@@ -2128,6 +2179,8 @@ async fn supply_report(node: &NodeHandle) -> SupplyResponse {
         unit: "MDS".into(),
         height: blocks.saturating_sub(1),
         issued,
+        scheduled,
+        never_issued,
         burned_genesis,
         burned_data,
         burned,
@@ -2230,7 +2283,7 @@ pub async fn get_richlist(
         return json_unavailable(index);
     };
     let m = &snap.meta;
-    let issued = crate::core::cumulative_reward(m.next);
+    let issued = crate::core::cumulative_reward(m.next).saturating_sub(m.unissued);
     let circulating = issued.saturating_sub(genesis_burn()).saturating_sub(m.burned);
     let share = |balance: u64| if circulating == 0 { 0.0 } else { balance as f64 / circulating as f64 };
     let held_by = |n: usize| share(snap.top.iter().take(n).map(|h| h.balance).sum());
@@ -2468,7 +2521,7 @@ pub async fn get_richlist_address(
     let Some((h, rank, m)) = found.filter(|_| index.status == "ready") else {
         return json_unavailable(index);
     };
-    let issued = crate::core::cumulative_reward(m.next);
+    let issued = crate::core::cumulative_reward(m.next).saturating_sub(m.unissued);
     let circulating = issued.saturating_sub(genesis_burn()).saturating_sub(m.burned);
     let genesis = is_genesis_address(&addr);
     Json(AddressBalanceResponse {

@@ -1,76 +1,203 @@
-integer invariant cases: 20000
-all percentages: miner / dividend / unminted
-CAP SWEEP: standard bonds, equal mining, iid exact binomial
-150 minimum bonds 135 nominal capital 17280 92 bonds 68.4524 / 15.7738 / 15.7738
-180 minimum bonds 112 nominal capital 14336 92 bonds 82.1369 / 8.9316 / 8.9316
-200 minimum bonds 101 nominal capital 12928 92 bonds 90.9808 / 4.5096 / 4.5096
-220 minimum bonds 92 nominal capital 11776 92 bonds 97.5127 / 1.2437 / 1.2437
-263 minimum bonds 77 nominal capital 9856 92 bonds 99.9961 / 0.0019 / 0.0019
-300 minimum bonds 68 nominal capital 8704 92 bonds 100.0000 / 0.0000 / 0.0000
-COLLATERAL PARTICIPATION, cap 263
-1 1.3046 / 1.2875 / 97.4079
-10 13.0456 / 11.3430 / 75.6114
-25 32.6141 / 21.9646 / 45.4213
-30 39.1369 / 23.7978 / 37.0653
-46 60.0099 / 19.9950 / 19.9950
-50 65.2282 / 17.3859 / 17.3859
-60 78.2738 / 10.8631 / 10.8631
-70 91.1529 / 4.4235 / 4.4235
-77 97.7686 / 1.1157 / 1.1157
-80 99.0882 / 0.4559 / 0.4559
-92 99.9961 / 0.0019 / 0.0019
-97 99.9998 / 0.0001 / 0.0001
-WINDOW SWEEP, constant capacity/day (263/14), 92 evenly active
-1 96.7246 / 1.6377 / 1.6377 at exact mean quota 89.9509 / 5.0241 / 5.0250
-3 99.3693 / 0.3153 / 0.3153 at exact mean quota 94.2175 / 2.8912 / 2.8912
-7 99.9257 / 0.0372 / 0.0372 at exact mean quota 96.2080 / 1.8960 / 1.8960
-14 99.9961 / 0.0019 / 0.0019 at exact mean quota 97.3200 / 1.3400 / 1.3400
-30 100.0000 / 0.0000 / 0.0000 at exact mean quota 98.1688 / 0.9156 / 0.9156
-80% FARM / 20% COMMUNITY, community 20 mining bonds, 97 preexisting dividend bonds; farm bonds new
-0 20.0000 / 0.0000 / 80.0000 farm gross 0.0000%, community dividend 0.0000%
-1 21.3046 / 1.2833 / 77.4121 farm gross 1.3177%, community dividend 1.2702%
-10 33.0456 / 10.9171 / 56.0373 farm gross 14.0659%, community dividend 9.8968%
-30 59.1369 / 19.7985 / 21.0646 farm gross 43.8137%, community dividend 15.1217%
-46 80.0099 / 9.9950 / 9.9950 farm gross 63.2251%, community dividend 6.7799%
-60 97.0890 / 1.4555 / 1.4555 farm gross 77.6452%, community dividend 0.8993%
-62 98.4411 / 0.7795 / 0.7795 farm gross 78.7450%, community dividend 0.4755%
-77 99.9998 / 0.0001 / 0.0001 farm gross 79.9998%, community dividend 0.0001%
-92 100.0000 / 0.0000 / 0.0000 farm gross 80.0000%, community dividend 0.0000%
-PHASE IN 46 mining bonds
-0 100.0000 / 0.0000 / 0.0000
-0.25 90.0025 / 4.9988 / 4.9988
-0.5 80.0050 / 9.9975 / 9.9975
-0.75 70.0074 / 14.9963 / 14.9963
-1 60.0099 / 19.9950 / 19.9950
-RENT: 80% farm, added standard bond, subsidy gains per day in S, uniform dispatch
-1 18.7857 18.7857
-10 187.8571 18.7857
-30 563.5714 18.7857
-46 864.1429 18.7857
-55 1032.3028 18.2677
-60 1110.0813 12.6767
-61 1120.8147 10.7334
-62 1129.5519 8.7372
-65 1145.1753 3.6792
-70 1151.5190 0.3901
-77 1151.9965 0.0041
-80 1151.9997 0.0004
-SKEW, 92 mining bonds, 80/20 hash, farm 30 community 62
-iid 59.1369 / 19.7985 / 21.0646
-least used 17 59.0433 / 20.0141 / 20.9426 observed hash [0.80098214 0.19901786]
-least used 42 59.1098 / 19.9959 / 20.8943 observed hash [0.80022817 0.19977183]
-least used 91 59.2515 / 19.9530 / 20.7955 observed hash [0.79847222 0.20152778]
-ACTIVATION manipulation: fixed cap, other group 20 bonds, 20% hash
-community own miner income per scheduled S independent of farm count: 0.1999999473925999
-CAPACITY at changing block rate: fixed 20160 heights; pure time comparison, 92 equal bonds
-0.5 99.9961 / 0.0019 / 0.0019 100.0000 / 0.0000 / 0.0000
-1 99.9961 / 0.0019 / 0.0019 99.9961 / 0.0019 / 0.0019
-2 99.9961 / 0.0019 / 0.0019 60.0099 / 19.9950 / 19.9950
-4 99.9961 / 0.0019 / 0.0019 30.0050 / 20.9918 / 49.0032
-CONCENTRATION: two equally sized initial cohorts; reinvestment vs spend
-0.01 365 50.09116645672893
-0.01 1825 50.45416109433031
-0.1 365 50.904103760186096
-0.1 1825 54.34966189155036
-0.25 365 52.22840104582663
-0.25 1825 60.067019707240014
+integer invariant cases: 20000; price monotone; splitting never adds capacity
+
+13.1 VECTORS (base MDS; also asserted in bonded_pow.rs)
+-------------------------------------------------------
+quota_price(460000) = 490001230  min_bond_value = 7840019680  smallest registrable coin = 2^33
+quota_price(530000) = 562223150  min_bond_value = 8995570400  smallest registrable coin = 2^34
+quota_price(594800) = 707091619  min_bond_value = 11313465904  smallest registrable coin = 2^34
+quota_price(659600) = 864725219  min_bond_value = 13835603504  smallest registrable coin = 2^34
+quota_price(1051200) = 2089003067  min_bond_value = 33424049072  smallest registrable coin = 2^35
+quota_price(1055600) = 2102478101  min_bond_value = 33639649616  smallest registrable coin = 2^35
+quota_price(1576800) = 2449473536  min_bond_value = 39191576576  smallest registrable coin = 2^36
+capacity(659600, 2^34) = 19
+split(659600, 536870912, (2^34, 1)) = (536870912, 0)
+split(659600, 536870912, (2^34, 19)) = (536870912, 0)
+split(659600, 536870912, (2^34, 20)) = (533312307, 3558605)
+split(659600, 536870912, (2^34, 38)) = (280690688, 256180224)
+split(659600, 536870912, (2^34, 76)) = (140345344, 396525568)
+split(659600, 536870912, (2^34, 20160)) = (529079, 536341833)
+split(659600, 2^30, (2^34, 38)) = (561381376, 512360448)
+capacity(594800, 2^34) = 24
+split(594800, 536870912, (2^34, 48)) = (404311471, 132559441)
+split(529999, 536870912, unbonded) = (536870912, 0)
+split(530000, 536870912, unbonded) = (536870912, 0)
+split(594800, 536870912, unbonded) = (268435456, 268435456)
+split(659600, 536870912, unbonded) = (0, 536870912)
+split(529999, 536870912, (2^34, 20160)) = (536870912, 0)
+split(659600, 7, (2^34, 3)) = (7, 0), split(659600, 1, (1, 20160)) = (0, 1)
+eligible: registered 500000, unlock 700000 -> 520159 False, 520160 True, 656799 True, 656800 False
+registration_ok(500000, 2^34, 563360) = False, 563361 = True, 2^33 at 500000 = True, 2^33 at 550000 = False, 459999 = False
+royalty: 529999 -> 0, 530000 -> 8388608, M=5,000,000 at 659600 -> 5000000, S=2^30 -> 16777216
+legacy_pick over values [2^37, 2^37, 2^38, 2^39]: {0: 0, 1: 3, 2: 1, 3: 3, 550000: 3, 550001: 2, 550002: 3, 550003: 3, 679600: 3, 1000000: 3, 18446744073709551615: 2}
+royalty_owed with ends [600000, 887000, 550001, 700000]: {529999: None, 550000: 3, 550001: None, 679600: 3, 1000000: None}
+
+11.2 CAPITAL REQUIREMENT K(h) = W * price(h); days = K / network output per day
+-------------------------------------------------------------------------------
+
+candidate phi 2% -> 5%
+    height       S     supply     phi    K gMDS   C-eq   days   flow  vs C=263
+   530,000  0.5000    527,800   2.00%    10,556  244.5     15   8.0%     1.08x
+   594,800  0.5000    560,200   2.37%    13,276  194.4     18   8.8%     1.35x
+   659,600  0.5000    592,600   2.74%    16,236  158.9     23   9.5%     1.65x
+ 1,051,199  0.5000    788,400   4.97%    39,222   65.8     54  14.0%     4.00x
+ 1,055,600  0.2500    789,500   5.00%    39,475   65.4    110   5.0%     4.02x
+ 1,576,800  0.1250    919,800   5.00%    45,990   56.1    256   5.0%     4.69x
+ 2,102,400  0.0625    985,500   5.00%    49,275   52.4    548   5.0%     5.02x
+ 2,628,000  0.0312  1,018,350   5.00%    50,918   50.7   1132   5.0%     5.19x
+
+review phi 2% -> 10%
+    height       S     supply     phi    K gMDS   C-eq   days   flow  vs C=263
+   530,000  0.5000    527,800   2.00%    10,556  244.5     15  18.1%     1.08x
+   594,800  0.5000    560,200   2.99%    16,729  154.2     23  20.0%     1.71x
+   659,600  0.5000    592,600   3.97%    23,542  109.6     33  22.0%     2.40x
+ 1,051,199  0.5000    788,400   9.93%    78,312   33.0    109  33.9%     7.98x
+ 1,055,600  0.2500    789,500  10.00%    78,950   32.7    219  10.0%     8.05x
+ 1,576,800  0.1250    919,800  10.00%    91,980   28.1    511  10.0%     9.37x
+ 2,102,400  0.0625    985,500  10.00%    98,550   26.2   1095  10.0%    10.04x
+ 2,628,000  0.0312  1,018,350  10.00%   101,835   25.3   2263  10.0%    10.38x
+
+revision 1, C=263: K = 9,812 gMDS at every height; days of output 14, 27, 55, 109
+candidate phi 2% -> 5%: peak flow 14.0% before the second halving, 23.0% after it
+review phi 2% -> 10%: peak flow 33.9% before the second halving, 58.1% after it
+
+Decomposition against C=263 (phi ramp x supply growth since taper start):
+  candidate phi 2% -> 5% at 1,055,600: x4.02 = x2.69 * x1.50
+  review phi 2% -> 10% at 1,055,600: x8.05 = x5.38 * x1.50
+
+Lock utilisation multipliers (T days locked, usable T - 14 - margin):
+  margin  0d: T=180: x1.08  T=365: x1.04  T=730: x1.02
+  margin 30d: T=180: x1.32  T=365: x1.14  T=730: x1.06
+  margin 90d: T=180: x2.37  T=365: x1.40  T=730: x1.17
+
+11.3 PARTICIPATION: 92 equal mining bonds, bonded value x * K(h), full activation
+---------------------------------------------------------------------------------
+     x      miner  never issued
+  0.10   10.0000%      90.0000%
+  0.25   25.0000%      75.0000%
+  0.50   50.0000%      50.0000%
+  0.75   74.9999%      25.0001%
+  0.90   89.8125%      10.1875%
+  1.00   97.3200%       2.6800%
+  1.10   99.7836%       0.2164%
+  1.20   99.9961%       0.0039%
+  1.50  100.0000%       0.0000%
+
+11.4 FARM 80% / COMMUNITY 20%: community bonded at x=1.2 on 20 bonds; farm on 64 bonds
+--------------------------------------------------------------------------------------
+ farm x  network miner  never issued  farm share of S  community share
+   0.00       19.9988%      80.0012%          0.0000%         19.9988%
+   0.25       39.9988%      60.0012%         20.0000%         19.9988%
+   0.50       59.9988%      40.0012%         40.0000%         19.9988%
+   0.75       79.9988%      20.0012%         60.0000%         19.9988%
+   1.00       98.0016%       1.9984%         78.0028%         19.9988%
+   1.20       99.9974%       0.0026%         79.9986%         19.9988%
+
+Farm capital path, candidate schedule (x=1 nominal; locked = nominal * 1.137 for 365-day locks and the 30-day margin; $0.25/gMDS reference):
+    height  nominal gMDS  locked gMDS  days of output  locked USD
+   530,000         8,445        9,602              17       2,401
+   594,800        10,621       12,077              21       3,019
+   659,600        12,988       14,769              26       3,692
+ 1,051,199        31,378       35,679              62       8,920
+ 1,055,600        31,580       35,909             125       8,977
+ 1,576,800        36,792       41,835             291      10,459
+
+Adaptive dispatch, aggregate quota 1.2 * W split unevenly: farm 30 bonds, community 62 bonds
+  iid: miner 59.1304%, never issued 40.8696%
+  least-used seed 17: miner 59.0368%, never issued 40.9632%, observed hash [0.801, 0.199]
+  least-used seed 42: miner 59.1033%, never issued 40.8967%, observed hash [0.8002, 0.1998]
+  least-used seed 91: miner 59.2450%, never issued 40.7550%, observed hash [0.7985, 0.2015]
+
+11.5 WINDOW LENGTH: 92 equal bonds, same capacity per day, iid
+--------------------------------------------------------------
+ days  miner, x=1.2  miner, x=1.0
+    1      96.7201%      89.9509%
+    3      99.3676%      94.2175%
+    7      99.9253%      96.2080%
+   14      99.9961%      97.3200%
+   30     100.0000%      98.1688%
+Pure 14-day timestamp window at changed block rates (x=1.2 at nominal rate):
+  0.5x blocks per day: miner 100.0000% (height window unchanged: 99.9961%)
+  2x blocks per day: miner 60.0000% (height window unchanged: 99.9961%)
+  4x blocks per day: miner 30.0000% (height window unchanged: 99.9961%)
+
+11.6 YIELD AND CARRYING COST, candidate schedule
+------------------------------------------------
+yield = subsidy a fully used quota unlocks per gMDS-year = 365 * output/day / K(h)
+carrying cost = r * K * 1.137 / annual output (price-independent)
+    height    yield  cost r=10%  cost r=20%
+   530,000    2490%        0.5%        0.9%
+   659,600    1619%        0.7%        1.4%
+ 1,051,199     670%        1.7%        3.4%
+ 1,055,600     333%        3.4%        6.8%
+ 1,576,800     143%        8.0%       15.9%
+ 2,102,400      67%       17.1%       34.1%
+ 2,628,000      32%       35.2%       70.5%
+
+11.8 RAMPS: miner share if bonded value stays at 1.2 * K(530,000) (92 equal bonds)
+----------------------------------------------------------------------------------
+bonded value held at 12,667 gMDS; census reference 97 x 128 = 12,416
+    height  beta  x cand  miner cand  x review  miner review
+   530,000  0.00    1.20   100.0000%      1.20     100.0000%
+   562,400  0.25    1.07    99.8496%      0.93      98.2092%
+   594,800  0.50    0.95    97.2212%      0.76      87.8594%
+   627,200  0.75    0.86    89.4860%      0.63      72.3704%
+   659,600  1.00    0.78    78.0205%      0.54      53.8076%
+   800,000  1.00    0.54    53.9710%      0.31      31.2814%
+ 1,055,600  1.00    0.32    32.0892%      0.16      16.0446%
+Unbonded blocks over the taper ramp: miner 1 - beta, never issued beta.
+
+11.9 MINIMUM BOND: B >= Q_MIN * price(h) at registration
+--------------------------------------------------------
+    height  price gMDS       Q=4      Q=8     Q=16     Q=32  coin@16
+   460,000      0.4563      1.83     3.65     7.30    14.60        8
+   530,000      0.5236      2.09     4.19     8.38    16.76       16
+   594,800      0.6585      2.63     5.27    10.54    21.07       16
+   659,600      0.8053      3.22     6.44    12.89    25.77       16
+ 1,051,200      1.9455      7.78    15.56    31.13    62.26       32
+ 1,055,600      1.9581      7.83    15.66    31.33    62.66       32
+ 1,576,800      2.2812      9.12    18.25    36.50    73.00       64
+
+share below which a solo miner holding one floor-sized coin is over-bonded (coin / K):
+     530,000: smallest coin 16 gMDS -> 0.152%; 1 gMDS -> 0.0095%; 128 gMDS -> 1.213%
+     659,600: smallest coin 16 gMDS -> 0.099%; 1 gMDS -> 0.0062%; 128 gMDS -> 0.788%
+   1,055,600: smallest coin 32 gMDS -> 0.081%; 1 gMDS -> 0.0025%; 128 gMDS -> 0.324%
+
+Variance headroom: quota needed per expected block for a given efficiency (ideal dispatch)
+  share   0.01%: E[blocks/window]      2.0  97%: x2.14  90%: x1.56
+  share   0.05%: E[blocks/window]     10.1  97%: x1.32  90%: x1.06
+  share   0.10%: E[blocks/window]     20.2  97%: x1.17  90%: x0.98
+  share   1.00%: E[blocks/window]    201.6  97%: x1.00  90%: x0.90
+  share  20.00%: E[blocks/window]   4032.0  97%: x0.97  90%: x0.90
+  share  80.00%: E[blocks/window]  16128.0  97%: x0.97  90%: x0.90
+
+11.10 LEGACY BONDS: capacity edge vs royalty
+--------------------------------------------
+Census 97 x 128 gMDS = 12,416 gMDS. Capacity as a multiple of W:
+    height  neutral  frozen price
+   530,000     1.18          1.18
+   594,800     0.94          1.18
+   659,600     0.76          1.18
+   800,000     0.53          1.18
+   880,000     0.44          1.18
+Locked coins cost nothing to delegate, so capacity above 1.0 W is offered at ~0 rent.
+
+Royalty: S/64 per block to one legacy bond, weighted by value
+-------------------------------------------------------------
+S=0.5: pot 11.25 gMDS/day; per 128 gMDS bond 0.1160 gMDS/day = 33.1% of the bond a year; cost to miners 1/64 = 1.5625% of S
+S=0.25: pot 5.62 gMDS/day; per 128 gMDS bond 0.0580 gMDS/day = 16.5% of the bond a year; cost to miners 1/64 = 1.5625% of S
+Lifetime royalty of a 128 gMDS bond registered by 530,000, up to its royalty end (until), 97-bond list:
+  until   600,000:   5.64 gMDS =  4.40% of the bond
+  until   656,800:  10.21 gMDS =  7.98% of the bond
+  until   700,000:  13.69 gMDS = 10.70% of the bond
+  until   800,000:  21.75 gMDS = 16.99% of the bond
+  until   887,000:  28.75 gMDS = 22.46% of the bond
+  1/32: 66.1% of the bond a year at S=0.5
+  1/128: 16.5% of the bond a year at S=0.5
+
+Royalty game checks (simulated over 530,000..887,000)
+-----------------------------------------------------
+proportional: 97 unequal entries, worst |picks/expected - 1| = 0.0359%
+registered 26% of entries: each registered entry still gets its own picks; royalty paid on 26.6% of blocks, never issued on 73.4%; producers owe it on 100% either way
+registered 46% of entries: each registered entry still gets its own picks; royalty paid on 46.0% of blocks, never issued on 54.0%; producers owe it on 100% either way
+registered 91% of entries: each registered entry still gets its own picks; royalty paid on 87.1% of blocks, never issued on 12.9%; producers owe it on 100% either way
+miner keeps max(0, M - S/64): non-decreasing over 4097 sampled M: True

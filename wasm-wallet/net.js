@@ -759,6 +759,25 @@ async function handleRpcRequest(id, method, params) {
             try { result = JSON.parse(text); }
             catch (_) { throw new Error(r.ok ? 'The node’s answer about the name is not JSON' : `The node could not answer about the name (HTTP ${r.status})`); }
 
+        } else if (method === 'getBondParams') {
+            // Bonded proof of work (rpc/bonds.rs): the light protocol has no
+            // requests for it, so HTTPS always.
+            const r = await gatewayFetch(`${url}/bond_params`, { cache: 'no-store' }, { priority: true });
+            if (!r.ok) throw new Error(`The node could not answer about bonds (HTTP ${r.status})`);
+            result = await r.json();
+
+        } else if (method === 'getBond' || method === 'getLegacyBond') {
+            // A 404 is an answer: not registered, or not on the legacy list.
+            const path = method === 'getBond' ? 'bond' : 'legacy_bond';
+            const r = await gatewayFetch(`${url}/${path}/${encodeURIComponent(params.id)}`, { cache: 'no-store' }, { priority: true });
+            if (r.status === 404) result = null;
+            else if (!r.ok) throw new Error(`The node could not answer about the bond (HTTP ${r.status})`);
+            else result = await r.json();
+
+        } else if (method === 'submitBondOp') {
+            const r = await gatewayFetch(`${url}/bond/submit`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(params.op), cache: 'no-store' }, { priority: true });
+            result = { ok: r.ok, body: r.ok ? null : await r.text() };
+
         } else if (method === 'getChat') {
             const r = await gatewayFetch(`${url}/api/chat`, { cache: 'no-store' });
             result = r.ok ? await r.json() : { messages: [], dictionary: [] };

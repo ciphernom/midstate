@@ -150,6 +150,50 @@ pub fn validate_timestamp(
     Ok(())
 }
 
+/// The weight a block adds to `depth`: its Proof-of-Work, plus the commit
+/// bonus from `COMMIT_WEIGHT_ACTIVATION_HEIGHT`, capped from
+/// `COMMIT_WEIGHT_CAP_ACTIVATION_HEIGHT`. `height` is the block's own height
+/// (the state's height before the block applies).
+///
+/// Consensus code: `apply_batch` adds exactly this. Anything that estimates a
+/// chain's work (the alternative-chain pre-check in `node.rs`) must call this
+/// rather than re-deriving it, or it ranks forks differently from consensus.
+pub fn block_weight(height: u64, target: &[u8; 32], commit_count: u64) -> u128 {
+    let mut block_work = calculate_work(target);
+
+    // NAKAMOTO CONSENSUS UPGRADE: Incentivize Commit inclusion.
+    // Starting at the activation height, we add the base Proof-of-Work value
+    // of each Commit to the block's total weight. This solves the Free-Rider
+    // problem: blocks with more Commits are strictly heavier, ensuring they win
+    // all tie-breakers and minimizing the miner's orphan rate.
+    if height >= crate::core::types::COMMIT_WEIGHT_ACTIVATION_HEIGHT {
+        // 2^24 hashes = 16,777,216 base work per Commit
+        let commit_bonus = (commit_count as u128) * 16_777_216;
+
+        // COMMIT WEIGHT CAP (see COMMIT_WEIGHT_CAP_ACTIVATION_HEIGHT).
+        //
+        // Uncapped, this bonus can exceed the block's own PoW by orders of
+        // magnitude, and Commit work is NOT exclusive to one fork: a Commit
+        // sealed in an honest block is still absent from a competing fork's
+        // `commitments` set, so an attacker can re-include the same freely
+        // gossiped Commits and claim weight the honest chain took hundreds of
+        // blocks to accrue. Capping the bonus at a fraction of the block's own
+        // work keeps the tie-break incentive while restoring the invariant that
+        // out-weighting the chain requires majority Proof-of-Work.
+        let commit_bonus = if height >= crate::core::types::COMMIT_WEIGHT_CAP_ACTIVATION_HEIGHT {
+            let cap = block_work
+                .saturating_mul(crate::core::types::COMMIT_WEIGHT_CAP_NUM)
+                / crate::core::types::COMMIT_WEIGHT_CAP_DEN;
+            commit_bonus.min(cap)
+        } else {
+            commit_bonus
+        };
+
+        block_work = block_work.saturating_add(commit_bonus);
+    }
+    block_work
+}
+
 /// Compute cumulative work contributed by a block with the given target.
 ///
 /// Saturating: targets so low that work would exceed `u128::MAX` clamp to
@@ -174,7 +218,19 @@ pub fn apply_batch(
     previous_timestamps: &[u64],
     spent_oracle: &mut std::collections::HashMap<[u8; 32], [u8; 32]>,
 ) -> Result<()> {
-    apply_batch_internal(state, batch, previous_timestamps, spent_oracle, None, false)
+    apply_batch_internal(state, batch, previous_timestamps, spent_oracle, None, false, crate::core::bonded_pow::LEGACY_BONDS)
+}
+
+/// `apply_batch` against another legacy royalty list, for tests that pay
+/// royalties: the real list is a release constant.
+#[cfg(all(test, feature = "fast-mining"))]
+pub(crate) fn apply_batch_with_legacy(
+    state: &mut State,
+    batch: &Batch,
+    previous_timestamps: &[u64],
+    legacy: &[crate::core::bonded_pow::LegacyBond],
+) -> Result<()> {
+    apply_batch_internal(state, batch, previous_timestamps, &mut std::collections::HashMap::new(), None, false, legacy)
 }
 
 /// # Safety
@@ -191,7 +247,15 @@ pub fn apply_batch_skip_pow(
     spent_oracle: &mut std::collections::HashMap<[u8; 32], [u8; 32]>,
     verified_mining_hash: [u8; 32],
 ) -> Result<()> {
-    apply_batch_internal(state, batch, previous_timestamps, spent_oracle, Some(verified_mining_hash), false)
+    apply_batch_internal(
+        state,
+        batch,
+        previous_timestamps,
+        spent_oracle,
+        Some(verified_mining_hash),
+        false,
+        crate::core::bonded_pow::LEGACY_BONDS,
+    )
 }
 
 /// # Safety
@@ -204,7 +268,15 @@ pub fn apply_batch_trusted(
     spent_oracle: &mut std::collections::HashMap<[u8; 32], [u8; 32]>,
     verified_mining_hash: [u8; 32],
 ) -> Result<()> {
-    apply_batch_internal(state, batch, previous_timestamps, spent_oracle, Some(verified_mining_hash), true)
+    apply_batch_internal(
+        state,
+        batch,
+        previous_timestamps,
+        spent_oracle,
+        Some(verified_mining_hash),
+        true,
+        crate::core::bonded_pow::LEGACY_BONDS,
+    )
 }
 
 /// Apply a single batch to `state`, advancing it by exactly one block.
@@ -250,6 +322,7 @@ fn apply_batch_internal(
     spent_oracle: &mut std::collections::HashMap<[u8; 32], [u8; 32]>,
     preverified_hash: Option<[u8; 32]>,
     skip_signatures: bool,
+    legacy: &[crate::core::bonded_pow::LegacyBond],
 ) -> Result<()> {
     // Single source of truth for the hashing mode of THIS block. Captured
     // once at function entry; every accumulator call below reads it instead
@@ -300,8 +373,15 @@ fn apply_batch_internal(
                     }
                 }
             }
+            Transaction::Bond(_) => {
+                seen_non_commit = true;
+            }
         }
     }
+
+    // Bonded PoW shape: no bond transactions below REGISTER_HEIGHT; from it,
+    // operations after every other transaction and a seal last.
+    let block_bonds = crate::core::bonds::scan_block(state.height, &batch.transactions)?;
 
     if reveal_count > MAX_BATCH_REVEALS {
         bail!("Batch exceeds max reveal count: {} > {}", reveal_count, MAX_BATCH_REVEALS);
@@ -444,8 +524,35 @@ fn apply_batch_internal(
         apply_transaction_no_sig_check(state, tx)?;
     }
 
-    // 3. Validate coinbase outputs
+    // Bonded PoW: run the block's bond rules from the parent's bond state
+    // (`state.bonds`, which ordinary transactions never touch) against the
+    // coins they left. Their result is committed by the seal.
     let reward = block_reward(state.height);
+    let prepared = if state.height >= crate::core::bonded_pow::REGISTER_HEIGHT {
+        let p = crate::core::bonds::prepare(
+            &state.bonds,
+            state.height,
+            reward,
+            &block_bonds.ops,
+            block_bonds.mine(),
+            &state.coins,
+            &state.coinbase_window,
+            legacy,
+            !skip_signatures,
+        )?;
+        if block_bonds.root() != Some(&p.root) {
+            bail!(
+                "Bond state root mismatch: expected {}, got {}",
+                hex::encode(p.root),
+                block_bonds.root().map(hex::encode).unwrap_or_default()
+            );
+        }
+        Some(p)
+    } else {
+        None
+    };
+
+    // 3. Validate coinbase outputs
     let allowed_value = reward.checked_add(total_fees).ok_or_else(|| anyhow::anyhow!("Reward overflow"))?;
 
     // Pre-check: reject duplicate coinbase coin IDs (same address+value+salt).
@@ -470,9 +577,16 @@ fn apply_batch_internal(
         coinbase_total = coinbase_total.checked_add(cb.value)
             .ok_or_else(|| anyhow::anyhow!("Coinbase value overflow"))?;
     }
-    if coinbase_total != allowed_value {
-        bail!("Coinbase total {} != expected {} (reward {} + fees {})",
-              coinbase_total, allowed_value, reward, total_fees);
+    match &prepared {
+        // From REGISTER_HEIGHT: the bonded split, less any royalty, plus fees,
+        // and the royalty outputs when a royalty is paid.
+        Some(p) => crate::core::bonds::check_coinbase(&batch.coinbase, &p.payout, &p.royalty, total_fees)?,
+        None => {
+            if coinbase_total != allowed_value {
+                bail!("Coinbase total {} != expected {} (reward {} + fees {})",
+                      coinbase_total, allowed_value, reward, total_fees);
+            }
+        }
     }
 
     // 4. Compute future midstate with coinbase coin IDs
@@ -532,6 +646,11 @@ fn apply_batch_internal(
         }
     }
 
+    // Bonded PoW: the seal's mining signature, made over the solved block.
+    if let (Some(p), Some(seal), false) = (&prepared, block_bonds.seal, skip_signatures) {
+        crate::core::bonds::verify_seal(&p.plan, seal, state.height, &state.header_hash, &mining_target, &batch.extension)?;
+    }
+
     // 6. Add coinbase coins to state
     for coin_id in &coinbase_ids {
         if !state.coins.insert(*coin_id, v2) {
@@ -543,42 +662,15 @@ fn apply_batch_internal(
     state.coinbase_window.record(state.height, &coinbase_ids);
 
     // 7. Finalize
+    if let Some(p) = prepared {
+        state.bonds = p.bonds;
+    }
     state.midstate = future_midstate;
     state.header_hash = batch.extension.final_hash;
     state.chain_mmr.append(&batch.extension.final_hash, v2);
 
-    let mut block_work = calculate_work(&batch.target);
-    
-    // NAKAMOTO CONSENSUS UPGRADE: Incentivize Commit inclusion.
-    // Starting at the activation height, we add the base Proof-of-Work value 
-    // of each Commit to the block's total weight. This solves the Free-Rider 
-    // problem: blocks with more Commits are strictly heavier, ensuring they win 
-    // all tie-breakers and minimizing the miner's orphan rate.
-    if state.height >= crate::core::types::COMMIT_WEIGHT_ACTIVATION_HEIGHT {
-        // 2^24 hashes = 16,777,216 base work per Commit
-        let commit_bonus = (commit_count as u128) * 16_777_216; 
-
-        // COMMIT WEIGHT CAP (see COMMIT_WEIGHT_CAP_ACTIVATION_HEIGHT).
-        //
-        // Uncapped, this bonus can exceed the block's own PoW by orders of
-        // magnitude, and Commit work is NOT exclusive to one fork: a Commit
-        // sealed in an honest block is still absent from a competing fork's
-        // `commitments` set, so an attacker can re-include the same freely
-        // gossiped Commits and claim weight the honest chain took hundreds of
-        // blocks to accrue. Capping the bonus at a fraction of the block's own
-        // work keeps the tie-break incentive while restoring the invariant that
-        // out-weighting the chain requires majority Proof-of-Work.
-        let commit_bonus = if state.height >= crate::core::types::COMMIT_WEIGHT_CAP_ACTIVATION_HEIGHT {
-            let cap = block_work
-                .saturating_mul(crate::core::types::COMMIT_WEIGHT_CAP_NUM)
-                / crate::core::types::COMMIT_WEIGHT_CAP_DEN;
-            commit_bonus.min(cap)
-        } else {
-            commit_bonus
-        };
-
-        block_work = block_work.saturating_add(commit_bonus);
-    }
+    // Pre-increment height: the block's own height (see `block_weight`).
+    let block_work = block_weight(state.height, &batch.target, commit_count as u64);
 
     state.depth += block_work;
     state.height += 1;
@@ -687,6 +779,23 @@ mod tests {
         } else {
             raw
         }
+    }
+
+    /// `block_weight` is the weight `apply_batch` adds, at each stage of the
+    /// commit bonus: none, uncapped, capped at a quarter of the block's work.
+    #[test]
+    fn block_weight_follows_the_commit_bonus_rules() {
+        let mut target = [0xffu8; 32];
+        target[..4].copy_from_slice(&[0, 0, 0, 0x2a]);
+        let work = calculate_work(&target);
+        assert!(work > 50_000_000 && work < 200_000_000, "about mainnet's work per block: {work}");
+        let act = crate::core::types::COMMIT_WEIGHT_ACTIVATION_HEIGHT;
+        let cap = crate::core::types::COMMIT_WEIGHT_CAP_ACTIVATION_HEIGHT;
+        assert_eq!(block_weight(act - 1, &target, 2000), work);
+        assert_eq!(block_weight(act, &target, 2000), work + 2000 * 16_777_216);
+        assert_eq!(block_weight(cap, &target, 2000), work + work / 4);
+        assert_eq!(block_weight(cap, &target, 1), work + 16_777_216);
+        assert_eq!(block_weight(cap, &target, 0), work);
     }
 
     /// A full block of Commits must never out-weigh the block's own PoW after
@@ -1187,11 +1296,375 @@ mod tests {
             header_hash: [0; 32],
             burned_wots: crate::core::mmr::UtxoAccumulator::new(),
             coinbase_window: Default::default(),
+            bonds: Default::default(),
         };
 
         let timestamps = vec![prev.timestamp];
 
         let result = validate_timestamp(999, &timestamps, 2000, 0);
         assert!(result.is_err());
+    }
+}
+
+/// Bonded PoW across its activation heights, on fast-mining's short schedule:
+/// registration, maturity, signed bonded blocks, the taper, the legacy
+/// royalty, delegation and the never-issued counter, through `apply_batch`.
+#[cfg(all(test, feature = "fast-mining"))]
+mod bonded_chain_tests {
+    use super::*;
+    use crate::core::bonded_pow::{self as bp, LegacyBond};
+    use crate::core::bonds::{self, BondOpening, BondTx, MineAuth};
+    use crate::core::extension::create_extension_at;
+    use crate::core::mss::{self, MssKeypair};
+    use crate::core::types::{compute_header_hash, decompose_value, CoinbaseOutput};
+
+    /// Fees plus coinbase, per block, so the test can check issuance.
+    struct Chain {
+        state: State,
+        timestamps: Vec<u64>,
+        legacy: Vec<LegacyBond>,
+        issued: u128,
+    }
+
+    struct Block {
+        ops: Vec<BondTx>,
+        mine: Option<MineAuth>,
+        /// Leave the royalty outputs out, or name the wrong root.
+        drop_royalty: bool,
+        bad_root: bool,
+        /// Sign with this key (None leaves a bonded seal unsigned).
+        sign: bool,
+    }
+
+    impl Block {
+        fn plain() -> Self {
+            Block { ops: vec![], mine: None, drop_royalty: false, bad_root: false, sign: true }
+        }
+        fn mined(auth: MineAuth) -> Self {
+            Block { mine: Some(auth), ..Self::plain() }
+        }
+    }
+
+    fn producer_outputs(state: &State, value: u64) -> Vec<CoinbaseOutput> {
+        decompose_value(value)
+            .into_iter()
+            .enumerate()
+            .map(|(i, value)| CoinbaseOutput {
+                address: hash_concat(&state.midstate, &(i as u64).to_le_bytes()),
+                value,
+                salt: hash_concat(&state.header_hash, &(i as u64).to_le_bytes()),
+            })
+            .collect()
+    }
+
+    impl Chain {
+        fn new(legacy: Vec<LegacyBond>) -> Self {
+            let state = State::genesis().0;
+            let timestamps = vec![state.timestamp];
+            Chain { state, timestamps, legacy, issued: 0 }
+        }
+
+        fn height(&self) -> u64 {
+            self.state.height
+        }
+
+        /// Build and solve the next block; `key` signs a bonded seal.
+        fn build(&self, b: &Block, key: Option<&mut MssKeypair>) -> Batch {
+            let st = &self.state;
+            let h = st.height;
+            let v2 = crate::core::types::is_v2_at(h);
+            let scheduled = block_reward(h);
+            let mut txs: Vec<Transaction> = b.ops.iter().cloned().map(Transaction::Bond).collect();
+            let mut coinbase = producer_outputs(st, scheduled);
+            if h >= bp::REGISTER_HEIGHT {
+                let ops: Vec<&BondTx> = b.ops.iter().collect();
+                // Build even what validation will refuse: the test is about
+                // what apply_batch says.
+                let p = bonds::prepare(&st.bonds, h, scheduled, &ops, b.mine.as_ref(), &st.coins, &st.coinbase_window, &self.legacy, false);
+                let (root, producer, royalty) = match &p {
+                    Ok(p) => (p.root, p.payout.producer(), p.royalty.clone()),
+                    // An invalid authorization: pay as if bonded within quota.
+                    Err(_) => ([0u8; 32], scheduled, Vec::new()),
+                };
+                let root = if b.bad_root { [7u8; 32] } else { root };
+                txs.push(Transaction::Bond(BondTx::Seal { mine: b.mine, root, sig: vec![] }));
+                coinbase = producer_outputs(st, producer);
+                if !b.drop_royalty {
+                    coinbase = bonds::with_royalty(coinbase, &royalty);
+                }
+            }
+            let mut m = st.midstate;
+            for tx in &txs {
+                if let Transaction::Bond(bt) = tx {
+                    m = hash_concat(&m, &bonds::commit_hash(bt));
+                }
+            }
+            let mut coins = st.coins.clone();
+            for cb in &coinbase {
+                m = hash_concat(&m, &cb.coin_id());
+                coins.insert(cb.coin_id(), v2);
+            }
+            let smt_root = hash_concat(&coins.root(v2), &st.commitments.root(v2));
+            let state_root = hash_concat(&smt_root, &st.chain_mmr.root(v2));
+            m = hash_concat(&m, &state_root);
+            let ts = st.timestamp + TARGET_BLOCK_TIME;
+            let header = BatchHeader {
+                height: h,
+                prev_header_hash: st.header_hash,
+                prev_midstate: st.midstate,
+                post_tx_midstate: m,
+                extension: Extension { nonce: 0, final_hash: [0u8; 32] },
+                timestamp: ts,
+                target: st.target,
+                state_root,
+            };
+            let mining_hash = crate::core::types::compute_header_hash(&header);
+            let extension = (0u64..)
+                .map(|n| create_extension_at(h, mining_hash, n))
+                .find(|e| e.final_hash < st.target)
+                .unwrap();
+            if let (true, Some(k)) = (b.sign && b.mine.is_some(), key) {
+                bonds::sign_seal(&mut txs, k, h, &st.header_hash, &mining_hash, &extension).unwrap();
+            }
+            let batch = Batch {
+                prev_midstate: st.midstate,
+                prev_header_hash: st.header_hash,
+                transactions: txs,
+                extension,
+                coinbase,
+                timestamp: ts,
+                target: st.target,
+                state_root,
+            };
+            assert_eq!(compute_header_hash(&batch.header()), mining_hash, "Batch::header folds bond transactions");
+            batch
+        }
+
+        fn apply(&mut self, batch: &Batch) -> Result<()> {
+            let mut next = self.state.clone();
+            apply_batch_with_legacy(&mut next, batch, &self.timestamps, &self.legacy)?;
+            let fees: u64 = batch.transactions.iter().map(|t| t.fee()).sum();
+            let cb: u64 = batch.coinbase.iter().map(|c| c.value).sum();
+            self.issued += (cb - fees) as u128;
+            self.timestamps.push(batch.timestamp);
+            next.target = adjust_difficulty(&next);
+            self.state = next;
+            Ok(())
+        }
+
+        fn push(&mut self, b: Block, key: Option<&mut MssKeypair>) -> Batch {
+            let h = self.height();
+            let batch = self.build(&b, key);
+            self.apply(&batch).unwrap_or_else(|e| panic!("block at {h}: {e}"));
+            batch
+        }
+
+        fn refuses(&self, b: Block, key: Option<&mut MssKeypair>, why: &str) -> String {
+            let batch = self.build(&b, key);
+            let mut probe = self.state.clone();
+            let e = apply_batch_with_legacy(&mut probe, &batch, &self.timestamps, &self.legacy)
+                .expect_err(why)
+                .to_string();
+            e
+        }
+
+        fn run_to(&mut self, h: u64) {
+            while self.height() < h {
+                self.push(Block::plain(), None);
+            }
+        }
+    }
+
+    fn register(owner: &mut MssKeypair, o: &BondOpening, root: Option<[u8; 32]>, payout: Option<[u8; 32]>) -> BondTx {
+        let until = if root.is_some() { bp::eligible_until(o.unlock_height) } else { 0 };
+        let msg = bonds::register_digest(o, &root, until, &payout);
+        BondTx::Register {
+            opening: o.clone(),
+            mining_root: root,
+            delegate_until: until,
+            payout,
+            owner_sig: owner.sign(&msg).unwrap().to_bytes(),
+        }
+    }
+
+    #[test]
+    fn a_bonded_chain_from_registration_to_full_taper() {
+        let mut owner = mss::keygen(&[1; 32], 3).unwrap();
+        let mut miner = mss::keygen(&[2; 32], 6).unwrap();
+        let mut miner2 = mss::keygen(&[3; 32], 2).unwrap();
+        // A big listed bond (the legacy royalty is paid to it) and a small
+        // unlisted one that never registers its listed twin.
+        let big = BondOpening { identifier: [9; 32], unlock_height: 10_000, owner_pk: owner.master_pk, value: 1 << 40, salt: [1; 32] };
+        let unlisted_twin = [0x55; 32];
+        let mut legacy = vec![
+            LegacyBond { coin_id: big.coin_id(), value: 1 << 37, until: bp::eligible_until(big.unlock_height) },
+            LegacyBond { coin_id: unlisted_twin, value: 1 << 37, until: 10_000 },
+        ];
+        legacy.sort_by_key(|b| b.coin_id);
+        let mut c = Chain::new(legacy);
+
+        // Below REGISTER_HEIGHT nothing bond-shaped is valid, a seal included.
+        c.run_to(bp::REGISTER_HEIGHT - 1);
+        let mut early = c.build(&Block::plain(), None);
+        early.transactions.push(Transaction::Bond(BondTx::Seal { mine: None, root: [0; 32], sig: vec![] }));
+        let mut probe = c.state.clone();
+        assert!(apply_batch_with_legacy(&mut probe, &early, &c.timestamps, &c.legacy).is_err());
+        c.push(Block::plain(), None);
+        assert_eq!(c.height(), bp::REGISTER_HEIGHT);
+
+        // From it, every block ends with a seal committing to the bond state.
+        let mut bare = c.build(&Block::plain(), None);
+        bare.transactions.pop();
+        let mut probe = c.state.clone();
+        let e = apply_batch_with_legacy(&mut probe, &bare, &c.timestamps, &c.legacy).unwrap_err().to_string();
+        assert!(e.contains("seal"), "{e}");
+        let e = c.refuses(Block { bad_root: true, ..Block::plain() }, None, "a wrong bond root");
+        assert!(e.contains("Bond state root"), "{e}");
+
+        // Register the big bond with a payout address, delegated to `miner`.
+        let v2 = crate::core::types::is_v2_at(c.height());
+        c.state.coins.insert(big.coin_id(), v2);
+        let payout = [0xAB; 32];
+        let reg = register(&mut owner, &big, Some(miner.master_pk), Some(payout));
+        let reg_height = c.height();
+        c.push(Block { ops: vec![reg.clone()], ..Block::plain() }, None);
+        assert!(c.state.bonds.records.contains_key(&big.coin_id()));
+        // The same registration again: refused.
+        c.refuses(Block { ops: vec![reg], ..Block::plain() }, None, "a second registration");
+
+        // It cannot mine until it matures.
+        let auth = MineAuth { bond_id: big.coin_id(), delegate_seq: 0 };
+        c.run_to(reg_height + bp::WINDOW - 1);
+        c.refuses(Block::mined(auth), Some(&mut miner.clone()), "an immature bond");
+        c.run_to(reg_height + bp::WINDOW);
+
+        // Bonded blocks must carry the mining key's signature over the work.
+        c.refuses(Block { sign: false, ..Block::mined(auth) }, Some(&mut miner), "an unsigned bonded seal");
+        let e = c.refuses(Block::mined(auth), Some(&mut miner2.clone()), "another key's signature");
+        assert!(e.contains("mining signature"), "{e}");
+        let mut signed = c.build(&Block::mined(auth), Some(&mut miner));
+        if let Some(Transaction::Bond(BondTx::Seal { sig, .. })) = signed.transactions.last_mut() {
+            let last = sig.len() - 1;
+            sig[last] ^= 1;
+        }
+        let mut probe = c.state.clone();
+        assert!(apply_batch_with_legacy(&mut probe, &signed, &c.timestamps, &c.legacy).is_err(), "a tampered signature");
+
+        // Bonded within quota before the taper: full subsidy, as unbonded.
+        let before = c.state.bonds.count(&big.coin_id());
+        c.push(Block::mined(auth), Some(&mut miner));
+        assert_eq!(c.state.bonds.count(&big.coin_id()), before + 1);
+        assert_eq!(c.state.bonds.never_issued, 0);
+
+        // Through the taper: unbonded blocks lose subsidy, the bond keeps all
+        // of it, and the royalty is paid to the listed, registered bond on
+        // its picks and never issued on the unregistered twin's.
+        c.run_to(bp::TAPER_HEIGHT);
+        let mut paid = 0u64;
+        let mut withheld = 0u128;
+        let mut unpaid_royalty = 0u128;
+        while c.height() < bp::FULL_HEIGHT + 2 {
+            let h = c.height();
+            let s = block_reward(h);
+            let owed = bp::royalty_owed(h, &c.legacy).map(|j| c.legacy[j].coin_id);
+            let bonded = h % 2 == 0;
+            let before = c.state.bonds.never_issued;
+            let batch = if bonded {
+                if owed == Some(big.coin_id()) {
+                    let e = c.refuses(Block { drop_royalty: true, ..Block::mined(auth) }, Some(&mut miner.clone()), "a missing royalty");
+                    assert!(e.contains("royalty"), "{e}");
+                }
+                c.push(Block::mined(auth), Some(&mut miner))
+            } else {
+                c.push(Block::plain(), None)
+            };
+            let to_payout: u64 = batch.coinbase.iter().filter(|o| o.address == payout).map(|o| o.value).sum();
+            let unissued = c.state.bonds.never_issued - before;
+            let split = bp::split(h, s, if bonded { Some((big.value, 1)) } else { None }).unwrap();
+            let royalty = if owed.is_some() { bp::royalty(h, s, split.miner) } else { 0 };
+            withheld += split.unminted as u128;
+            match owed {
+                Some(id) if id == big.coin_id() => {
+                    paid += royalty;
+                    assert_eq!(to_payout, royalty, "the royalty at {h}");
+                    assert_eq!(unissued, split.unminted as u128, "height {h}");
+                }
+                Some(_) => {
+                    unpaid_royalty += royalty as u128;
+                    assert_eq!(to_payout, 0);
+                    assert_eq!(unissued, split.unminted as u128 + royalty as u128, "height {h}");
+                }
+                None => {
+                    assert_eq!(to_payout, 0);
+                    assert_eq!(unissued, split.unminted as u128, "height {h}");
+                }
+            }
+            if bonded {
+                assert_eq!(split.unminted, 0, "within quota at {h}");
+            }
+        }
+        assert!(paid > 0 && unpaid_royalty > 0 && withheld > 0);
+        assert_eq!(c.state.bonds.never_issued, withheld + unpaid_royalty);
+        // Supply identity: what blocks issued and what they left unissued add
+        // up to the schedule.
+        let scheduled = crate::core::types::cumulative_reward(c.height()) as u128;
+        assert_eq!(c.issued + c.state.bonds.never_issued, scheduled);
+
+        // Delegation: from the block after it, only the new key can sign.
+        let msg = bonds::delegate_digest(&big.coin_id(), 1, &Some(miner2.master_pk), bp::eligible_until(big.unlock_height));
+        let del = BondTx::Delegate {
+            bond_id: big.coin_id(),
+            seq: 1,
+            mining_root: Some(miner2.master_pk),
+            delegate_until: bp::eligible_until(big.unlock_height),
+            owner_sig: owner.sign(&msg).unwrap().to_bytes(),
+        };
+        // The block carrying it is still authorized under the old delegation.
+        c.push(Block { ops: vec![del], ..Block::mined(auth) }, Some(&mut miner));
+        c.refuses(Block::mined(auth), Some(&mut miner.clone()), "a stale delegation sequence");
+        let auth2 = MineAuth { delegate_seq: 1, ..auth };
+        c.refuses(Block::mined(auth2), Some(&mut miner.clone()), "the old key");
+        c.push(Block::mined(auth2), Some(&mut miner2));
+
+        // Unbonded after full taper: fee-only, and still valid.
+        let h = c.height();
+        assert_eq!(bp::split(h, block_reward(h), None).unwrap().miner, 0);
+        c.push(Block::plain(), None);
+        let scheduled = crate::core::types::cumulative_reward(c.height()) as u128;
+        assert_eq!(c.issued + c.state.bonds.never_issued, scheduled);
+    }
+
+    /// Over its quota a bond earns less, and each extra block pays less than
+    /// the one before; its count falls back as blocks leave the window.
+    #[test]
+    fn over_quota_blocks_taper_and_the_window_forgets() {
+        let mut owner = mss::keygen(&[4; 32], 2).unwrap();
+        let mut miner = mss::keygen(&[5; 32], 6).unwrap();
+        let mut c = Chain::new(Vec::new());
+        c.run_to(bp::REGISTER_HEIGHT);
+        // The smallest bond that registers: little quota at full taper.
+        let value = bp::min_bond_value(c.height()).next_power_of_two();
+        let small = BondOpening { identifier: [8; 32], unlock_height: 10_000, owner_pk: owner.master_pk, value, salt: [2; 32] };
+        let v2 = crate::core::types::is_v2_at(c.height());
+        c.state.coins.insert(small.coin_id(), v2);
+        let reg_height = c.height();
+        c.push(Block { ops: vec![register(&mut owner, &small, Some(miner.master_pk), None)], ..Block::plain() }, None);
+        c.run_to(bp::FULL_HEIGHT.max(reg_height + bp::WINDOW));
+        let auth = MineAuth { bond_id: small.coin_id(), delegate_seq: 0 };
+        let mut last_miner = u64::MAX;
+        for _ in 0..12 {
+            let h = c.height();
+            let n = c.state.bonds.count(&small.coin_id()) + 1;
+            let before = c.state.bonds.never_issued;
+            c.push(Block::mined(auth), Some(&mut miner));
+            let split = bp::split(h, block_reward(h), Some((value, n))).unwrap();
+            assert_eq!(c.state.bonds.never_issued - before, split.unminted as u128);
+            assert!(split.miner <= last_miner, "never more for one more block");
+            last_miner = split.miner;
+        }
+        assert!(last_miner < block_reward(c.height()), "over quota at the end");
+        // Unbonded blocks push the bond's blocks out of the window.
+        c.run_to(c.height() + bp::WINDOW);
+        assert_eq!(c.state.bonds.count(&small.coin_id()), 0);
     }
 }

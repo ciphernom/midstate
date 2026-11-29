@@ -25,6 +25,7 @@ pub mod eth_wire;
 pub mod evm;
 pub mod ledger;
 pub mod mining;
+pub mod mining_key;
 pub mod mwb;
 pub mod mwb_account;
 pub mod mwb_link;

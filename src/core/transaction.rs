@@ -63,8 +63,11 @@ pub fn unpack_spam_nonce(spam_nonce: u64) -> (u32, u32) {
 /// # Formal Specification
 /// ```text
 /// Pre:  true
-/// Post: count_leading_zeros(result_hash) >= required_pow?
-///       result! = packed(actual_nonce, anchor_height)
+/// Post: result = Some(n) ⇒ count_leading_zeros(result_hash) >= required_pow?
+///                          ∧ n = packed(actual_nonce, anchor_height)
+///       result = None ⇒ no 32-bit nonce works under this anchor; a later
+///                       block, or an older anchor (`mine_pow_at`), gives a
+///                       fresh space
 /// ```
 ///
 /// ```zed
@@ -82,39 +85,71 @@ pub fn unpack_spam_nonce(spam_nonce: u64) -> (u32, u32) {
 ///            (current_height? < V3_ACT ⇒ 𝒵(ℋ(le4(current_height?) ⌢ commitment? ⌢ le4(n))) ≥ required_pow?) ∧
 ///            spam_nonce! = pack(n, anchor_height)
 /// ```
-pub fn mine_pow(commitment: &[u8; 32], required_pow: u32, current_height: u64, header_hash: [u8; 32]) -> u64 {
-    let mut n = 0u32;
-    
+pub fn mine_pow(commitment: &[u8; 32], required_pow: u32, current_height: u64, header_hash: [u8; 32]) -> Option<u64> {
+    // One thread (no thread is spawned: the web wallet runs this in WASM),
+    // nonces in order. The nonce is 32 bits, so one anchor holds 2^32 tries:
+    // at 30 bits that has no solution about 1.8% of the time, at 31 bits
+    // 13.5%. The old loop wrapped its u32 counter there and searched the same
+    // space forever (or panicked in a debug build).
     if current_height >= crate::core::types::COMMIT_REPLAY_FIX_ACTIVATION_HEIGHT {
         let anchor_height = current_height.saturating_sub(1) as u32;
         let mut data = [0u8; 68];
         data[0..32].copy_from_slice(&header_hash);
         data[32..64].copy_from_slice(commitment);
-        
-        loop {
+        for n in 0..=u32::MAX {
             data[64..68].copy_from_slice(&n.to_le_bytes());
-            let h = crate::core::types::hash(&data);
-            
-            if crate::core::types::count_leading_zeros(&h) >= required_pow {
-                return pack_spam_nonce(n, anchor_height);
+            if crate::core::types::count_leading_zeros(&crate::core::types::hash(&data)) >= required_pow {
+                return Some(pack_spam_nonce(n, anchor_height));
             }
-            n += 1;
         }
     } else {
         let target_height = current_height as u32;
         let mut v2_data = [0u8; 40];
         v2_data[0..4].copy_from_slice(&target_height.to_le_bytes());
         v2_data[4..36].copy_from_slice(commitment);
-        
-        loop {
+        for n in 0..=u32::MAX {
             v2_data[36..40].copy_from_slice(&n.to_le_bytes());
-            let h = crate::core::types::hash(&v2_data);
-            if crate::core::types::count_leading_zeros(&h) >= required_pow {
-                return pack_spam_nonce(n, target_height);
+            if crate::core::types::count_leading_zeros(&crate::core::types::hash(&v2_data)) >= required_pow {
+                return Some(pack_spam_nonce(n, target_height));
             }
-            n += 1;
         }
     }
+    None
+}
+
+/// How many anchors [`mine_pow_at`] tries before giving up.
+const POW_ANCHORS_TRIED: u64 = 8;
+
+/// [`mine_pow`] against `state`'s tip, moving the anchor back a block at a
+/// time when an anchor's 2^32 nonces hold no solution. An older anchor is as
+/// valid as the tip's while it is inside `COMMIT_POW_WINDOW`; it only expires
+/// sooner. `None` only if every anchor tried is empty: at 31 bits each is
+/// empty 13.5% of the time, all eight about once in ten million.
+pub fn mine_pow_at(commitment: &[u8; 32], required_pow: u32, state: &crate::core::State) -> Option<u64> {
+    mine_pow_from(commitment, required_pow, state, 0)
+}
+
+fn mine_pow_from(commitment: &[u8; 32], required_pow: u32, state: &crate::core::State, skip: u64) -> Option<u64> {
+    let height = state.height;
+    if height < crate::core::types::COMMIT_REPLAY_FIX_ACTIVATION_HEIGHT {
+        return mine_pow(commitment, required_pow, height, state.header_hash);
+    }
+    for back in skip..skip + POW_ANCHORS_TRIED {
+        // `mine_pow` anchors to the block before its `current_height`.
+        let anchor = height.checked_sub(1 + back)?;
+        if height - anchor > crate::core::types::COMMIT_POW_WINDOW {
+            return None;
+        }
+        let anchor_hash = if back == 0 {
+            state.header_hash
+        } else {
+            *state.chain_mmr.get(crate::core::mmr::mmr_size(anchor))?
+        };
+        if let Some(n) = mine_pow(commitment, required_pow, anchor + 1, anchor_hash) {
+            return Some(n);
+        }
+    }
+    None
 }
 
 /// [`mine_pow`] on `threads` threads, each searching its own stride of the
@@ -338,6 +373,8 @@ pub fn verify_transaction_sigs(
 ) -> Result<()> {
     match tx {
         Transaction::Commit { .. } => Ok(()),
+        // Bond signatures depend on bond state; `core::bonds::prepare` checks them.
+        Transaction::Bond(_) => Ok(()),
         Transaction::Reveal { inputs, witnesses, outputs, salt, .. } => {
             let input_coin_ids: Vec<[u8; 32]> = inputs.iter().map(|i| i.coin_id()).collect();
             let output_commit_hashes: Vec<[u8; 32]> = outputs.iter()
@@ -482,7 +519,7 @@ pub fn apply_transaction_no_sig_check(state: &mut State, tx: &Transaction) -> Re
     let v2 = crate::core::types::is_v2_at(state.height);
 
     match tx {
-        Transaction::Commit { .. } => {
+        Transaction::Commit { .. } | Transaction::Bond(_) => {
             // Commits are cheap — just delegate to the normal path
             apply_transaction(state, tx)
         }
@@ -788,6 +825,14 @@ pub fn apply_transaction(state: &mut State, tx: &Transaction) -> Result<()> {
             state.expirations.insert(state.height, list);
 
             state.midstate = hash_concat(&state.midstate, commitment);
+            Ok(())
+        }
+
+        // Bond transactions only join the midstate here. Their rules run
+        // against bond state after the block's other transactions
+        // (`core::bonds::prepare`, from `apply_batch_internal`).
+        Transaction::Bond(b) => {
+            state.midstate = hash_concat(&state.midstate, &crate::core::bonds::commit_hash(b));
             Ok(())
         }
 
@@ -1132,6 +1177,9 @@ fn verify_predicate(
 /// Validate a transaction without applying it (read-only consensus check).
 pub fn validate_transaction(state: &State, tx: &Transaction) -> Result<()> {
     match tx {
+        Transaction::Bond(_) => {
+            bail!("bond transactions are not mempool transactions (submit them to /bond/submit)")
+        }
         Transaction::Commit { commitment, spam_nonce } => {
             validate_commit_pow(commitment, *spam_nonce, state)?;
             if state.commitments.contains(commitment) {
@@ -1233,7 +1281,10 @@ pub fn validate_transaction(state: &State, tx: &Transaction) -> Result<()> {
             Ok(())
         }
         Transaction::Consolidate { inputs, witness, outputs, salt, .. } => {
-            if inputs.is_empty() { bail!("Must spend at least one coin"); }
+            // The same floor as both apply paths. Admitting a one-input
+            // Consolidate that no block can include lets it sit at the top of
+            // the fee order for its whole TTL, never paying its fee.
+            if inputs.len() < 2 { bail!("Consolidate transactions must spend at least two coins"); }
             if outputs.is_empty() { bail!("Must create at least one coin"); }
             if inputs.len() > crate::core::types::MAX_CONSOLIDATE_INPUTS { bail!("Too many inputs (max {})", crate::core::types::MAX_CONSOLIDATE_INPUTS); }
             if outputs.len() > MAX_TX_OUTPUTS { bail!("Too many outputs (max {})", MAX_TX_OUTPUTS); }
@@ -1318,6 +1369,7 @@ mod tests {
             chain_mmr: crate::core::mmr::MerkleMountainRange::new(),
             burned_wots: UtxoAccumulator::new(),
             coinbase_window: Default::default(),
+            bonds: Default::default(),
         }
     }
 
@@ -1329,7 +1381,7 @@ mod tests {
     /// that could never validate at any difficulty — and it silently survived a
     /// V2 and a V3 fork because the rejection tests still passed.
     fn mine_commit_nonce_at(commitment: &[u8; 32], state: &crate::core::State) -> u64 {
-        mine_pow(commitment, MIN_COMMIT_POW_BITS, state.height, [0u8; 32])
+        mine_pow(commitment, MIN_COMMIT_POW_BITS, state.height, [0u8; 32]).expect("a nonce at test difficulty")
     }
 
     fn mine_commit_nonce(commitment: &[u8; 32]) -> u64 {
@@ -1752,6 +1804,31 @@ mod tests {
         (count_leading_zeros(&h), anchor)
     }
 
+    /// `mine_pow_at` against a tip past the anchored-PoW fork: the tip's
+    /// anchor first, then older ones, each accepted by `evaluate_commit_pow`.
+    #[test]
+    fn mine_pow_at_anchors_to_the_tip_or_older_blocks() {
+        let mut state = crate::core::State::genesis().0;
+        let height = crate::core::types::COMMIT_REPLAY_FIX_ACTIVATION_HEIGHT + 20;
+        // One leaf per block 0..height, as the chain MMR holds them.
+        while state.chain_mmr.leaf_count() < height {
+            let n = state.chain_mmr.leaf_count();
+            state.chain_mmr.append(&hash(&n.to_le_bytes()), true);
+        }
+        state.height = height;
+        state.header_hash = *state.chain_mmr.get(crate::core::mmr::mmr_size(height - 1)).unwrap();
+        let commitment = hash(b"anchored commit");
+
+        let at_tip = mine_pow_at(&commitment, MIN_COMMIT_POW_BITS, &state).unwrap();
+        assert_eq!(unpack_spam_nonce(at_tip).0 as u64, height - 1);
+        assert!(evaluate_commit_pow(&commitment, at_tip, &state).unwrap() >= MIN_COMMIT_POW_BITS);
+
+        // As when the tip's 2^32 nonces hold no solution: three anchors back.
+        let older = mine_pow_from(&commitment, MIN_COMMIT_POW_BITS, &state, 3).unwrap();
+        assert_eq!(unpack_spam_nonce(older).0 as u64, height - 4);
+        assert!(evaluate_commit_pow(&commitment, older, &state).unwrap() >= MIN_COMMIT_POW_BITS);
+    }
+
     /// One thread finds exactly `mine_pow`'s nonce; several find a valid one
     /// under the same anchor. Both preimage layouts.
     #[test]
@@ -1761,7 +1838,7 @@ mod tests {
             for i in 0..4u8 {
                 let commitment = hash(&[i, height as u8]);
                 let one = mine_pow_parallel(&commitment, 12, height, header_hash, 1).unwrap();
-                assert_eq!(one, mine_pow(&commitment, 12, height, header_hash));
+                assert_eq!(Some(one), mine_pow(&commitment, 12, height, header_hash));
                 let many = mine_pow_parallel(&commitment, 12, height, header_hash, 3).unwrap();
                 let (zeros, anchor) = pow_zeros(&commitment, many, height, header_hash);
                 assert!(zeros >= 12);

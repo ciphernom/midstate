@@ -235,7 +235,7 @@ impl<'t> Writer<'t> {
             let (inputs, witnesses, outputs): (&[InputReveal], &[Witness], &[OutputData]) = match tx {
                 Transaction::Reveal { inputs, witnesses, outputs, .. } => (inputs, witnesses, outputs),
                 Transaction::Consolidate { outputs, .. } => (&[], &[], outputs),
-                Transaction::Commit { .. } => continue,
+                Transaction::Commit { .. } | Transaction::Bond(_) => continue,
             };
             let Some(thread) = m.thread else {
                 if let Some(t) = outputs.iter().find(|o| o.coin_id() == genesis).and_then(Thread::of) {

@@ -325,6 +325,8 @@ pub struct App {
     /// 0: lock on this wallet's own mining key (it mines from here);
     /// 1: on another key (a pool's, for a co-bond, or one of midwimble's).
     pub bond_key_mode: usize,
+    /// Midstate's bonded proof of work, and this app's node's mining key.
+    pub bonded_pow: Option<BondedPowView>,
 
     // Bonds for rent (Bonds tab)
     /// 0: this wallet's bonds; 1: bonds for rent.
@@ -639,6 +641,7 @@ impl App {
             bonds_last_poll: 0.0,
             bond_rules: None,
             bond_key_mode: 0,
+            bonded_pow: None,
             bonds_view: 0,
             rentals: None,
             rent_days: "30".into(),
@@ -1356,6 +1359,7 @@ impl App {
             Msg::MwbNode(n) => self.mwb_node = n,
             Msg::MwbHistory(v) => self.mwb_history = v,
             Msg::MwbCoins(v) => self.mwb_coins = v,
+            Msg::BondedPow(v) => self.bonded_pow = Some(v),
             Msg::BondRules(r) => {
                 // Start the amount at what a new bond needs, once.
                 if self.bond_rules.is_none() && r.registration_min.is_power_of_two() {
@@ -1611,6 +1615,7 @@ impl eframe::App for App {
                 self.bonds_last_poll = t;
                 self.go(ctx, Action::LoadBonds);
                 self.go(ctx, Action::LoadBondRules);
+                self.go(ctx, Action::LoadBondedPow);
                 self.go(ctx, Action::LoadRentals);
                 if self.balance.is_none() {
                     self.go(ctx, Action::LoadBalance);
@@ -1910,6 +1915,8 @@ async fn boot() -> anyhow::Result<WalletdHandle> {
         data_dir: chain_dir.clone(),
         p2p_port: p.p2p_port,
         rpc_port: p.rpc_port,
+        // Bonded PoW: the key the node signs its miner's bonded blocks with.
+        bond_key: midstate_walletd::mining_key::current(&chain_dir),
         ..Default::default()
     };
     let rpc_url = cfg.rpc_port.map(|p| format!("http://127.0.0.1:{p}"));

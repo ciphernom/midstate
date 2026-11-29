@@ -619,6 +619,21 @@ mod opt_hex32 {
 mod tests {
     use super::*;
 
+    /// Bonded PoW registers a bond with a signature from this key, made by
+    /// the node crate's CLI (`midstate::wallet::bonds`): both must derive
+    /// the same owner tree from the phrase.
+    #[test]
+    fn owner_keys_match_the_node_crates() {
+        for (mk, until) in [([7u8; 32], 500_000u64), ([0xab; 32], 659_600), ([0; 32], u64::MAX)] {
+            assert_eq!(owner_index(&mk, until), midstate::wallet::bonds::owner_index(&mk, until));
+        }
+        assert_eq!(OWNER_HEIGHT, midstate::wallet::bonds::OWNER_HEIGHT);
+        let master = [5u8; 32];
+        let a = derive_owner(&master, &[7; 32], 500_000).unwrap();
+        let b = midstate::wallet::bonds::derive_owner(&master, &[7; 32], 500_000).unwrap();
+        assert_eq!(a.master_pk, b.master_pk);
+    }
+
     /// midwimble `docs/BONDED_POW.md`: the vector both codebases carry.
     fn golden_script() -> String {
         format!("012000{}10010300801a0633012000{}3201010001", "11".repeat(32), "22".repeat(32))

@@ -671,6 +671,92 @@ pub struct BondView {
     /// The pool a co-bond was handed to, by its address; empty for none.
     #[serde(default)]
     pub pool: String,
+    /// Its registration with Midstate's bonded proof of work, which is apart
+    /// from midwimble's.
+    #[serde(default)]
+    pub midstate: BondMidstateView,
+}
+
+/// One bond under Midstate's bonded proof of work (`midstate::core::bonds`):
+/// registered with the chain, it lets the mining key it is delegated to keep
+/// a block's full subsidy, within its quota.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BondMidstateView {
+    /// "" (nothing to do with Midstate: bonds do not register yet, the coin
+    /// is gone, or the bond is rented) | "unregistered" | "queued" |
+    /// "registered" | "ended".
+    pub status: String,
+    /// Where it stands, in a sentence.
+    pub note: String,
+    pub can_register: bool,
+    pub can_delegate: bool,
+    /// The mining key it is delegated to (hex), or "" for none.
+    pub mining_root: String,
+    /// That key is this app's node's.
+    pub mines_here: bool,
+    pub delegate_until: u64,
+    pub delegate_seq: u64,
+    /// It can authorize blocks from `eligible_from` to before `eligible_until`.
+    pub eligible_from: u64,
+    pub eligible_until: u64,
+    /// It can authorize the next block.
+    pub can_mine: bool,
+    /// Blocks it authorized in the last window, against the blocks its value
+    /// covers at full subsidy.
+    pub window_blocks: u64,
+    pub capacity: u64,
+    /// On the legacy list (Midwimble's bonders when bonded proof of work was
+    /// proposed): owed a share of the royalty.
+    pub legacy: bool,
+    /// Where its royalties go (checksummed), or "".
+    pub payout: String,
+    /// The coins this wallet holds at that address, and their value.
+    pub royalty_coins: u64,
+    pub royalty_value: u64,
+    /// Signatures its owner key has left. The last one is kept for the unbond.
+    pub owner_left: u64,
+}
+
+/// Who a bond's registration or delegation lets mine with it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DelegateTarget {
+    /// This app's node's mining key.
+    ThisNode,
+    /// A mining key's root (hex): a pool's, or another node's.
+    Root(String),
+    /// Nobody: the bond does not mine.
+    Nobody,
+}
+
+/// Bonded proof of work on this app's node (`midstate::core::bonded_pow`),
+/// and the node's mining key.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct BondedPowView {
+    /// The next block's height.
+    pub height: u64,
+    pub register_height: u64,
+    pub taper_height: u64,
+    pub full_height: u64,
+    pub window: u64,
+    pub margin: u64,
+    /// Bond value per block of quota, per window.
+    pub quota_price: u64,
+    /// The smallest bond that can register now.
+    pub min_bond_value: u64,
+    /// The next block's subsidy with a bond within its quota, and without.
+    pub scheduled_reward: u64,
+    pub unbonded_reward: u64,
+    /// "none" | "making" | "ready" | "spent" | "failed".
+    pub key_status: String,
+    /// Why making or loading the key failed.
+    pub key_note: String,
+    pub key_root: String,
+    pub key_left: u64,
+    pub key_total: u64,
+    /// This wallet's bonds registered with Midstate, and how many of them
+    /// are delegated to the node's key.
+    pub registered: u64,
+    pub delegated_here: u64,
 }
 
 /// Bonds for rent (see walletd `rental`): the market, this wallet's offers,

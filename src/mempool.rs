@@ -31,6 +31,12 @@ const MAX_MEMPOOL_BYTES: u64 = 100_000_000;
 
 /// Total mempool capacity is the sum of both pools.
 pub const MAX_MEMPOOL_SIZE: usize = MAX_MEMPOOL_REVEALS + MAX_PENDING_COMMITS;
+
+/// How far down the fee order a block template looks for reveals it can
+/// include, and how far [`Mempool::evict_unappliable`] checks them. A block
+/// still takes at most `MAX_BATCH_REVEALS`; this bounds the work of skipping
+/// the ones that do not apply.
+pub const TEMPLATE_REVEAL_SCAN: usize = 4 * crate::core::MAX_BATCH_REVEALS;
 const MIN_FEE_PER_KB: u64 = 10;
 /// Scaling factor used when computing fee rates to preserve precision
 /// while staying in integer arithmetic. fee_rate = fee * FEE_RATE_SCALE / bytes.
@@ -58,6 +64,13 @@ fn get_tx_id(tx: &Transaction) -> [u8; 32] {
             for i in inputs { hasher.update(&i.coin_id()); }
             for o in outputs { hasher.update(&o.hash_for_commitment()); }
             hasher.update(salt);
+            *hasher.finalize().as_bytes()
+        }
+        // Never admitted (`validate_transaction`); an id for completeness.
+        Transaction::Bond(b) => {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&[0x03]);
+            hasher.update(&crate::core::bonds::commit_hash(b));
             *hasher.finalize().as_bytes()
         }
     }
@@ -194,8 +207,19 @@ impl Mempool {
 
     /// Convenience method to get the required Proof-of-Work based on the
     /// *current* size of the mempool's commit pool.
+    ///
+    /// When the pool is full, admission also needs strictly more leading
+    /// zeros than the weakest pooled commit (it must evict one), so that is
+    /// the figure to advertise: a wallet that mines exactly the curve's
+    /// value would otherwise be refused about half the time.
     pub fn required_commit_pow(&self) -> u32 {
-        Self::calculate_required_pow(self.commits.len())
+        let curve = Self::calculate_required_pow(self.commits.len());
+        if self.commits.len() >= MAX_PENDING_COMMITS {
+            if let Some(&(lowest, _)) = self.commits_by_pow.iter().next() {
+                return curve.max(lowest.saturating_add(1));
+            }
+        }
+        curve
     }
 
     /// Internal helper to safely remove a Reveal and all its tracking indices
@@ -262,9 +286,13 @@ impl Mempool {
                 }
             }
             Transaction::Reveal { .. } | Transaction::Consolidate { .. } => (None, None),
+            Transaction::Bond(_) => {
+                anyhow::bail!("bond transactions are not mempool transactions (submit them to /bond/submit)")
+            }
         };
 
         match tx {
+            Transaction::Bond(_) => unreachable!("refused above"),
             Transaction::Commit { commitment, spam_nonce } => {
                 let actual_zeros = actual_zeros.unwrap();
 
@@ -469,9 +497,8 @@ impl Mempool {
     ///   (coins and commitments must still exist).
     /// - Duplicate detection (commitment or input already pending).
     ///
-    /// Capacity limits are also relaxed: the pools may temporarily exceed
-    /// their soft caps. The trailing call to [`prune_invalid`](Self::prune_invalid)
-    /// brings them back into range.
+    /// Capacity limits apply after the restore: [`enforce_capacity`](Self::enforce_capacity)
+    /// evicts the weakest commits and the cheapest reveals beyond them.
     pub fn re_add(&mut self, txs: Vec<Transaction>, state: &State) {
         let mut restored = 0usize;
 
@@ -483,10 +510,13 @@ impl Mempool {
                 Transaction::Reveal { .. } | Transaction::Consolidate { .. } => {
                     tx.input_coin_ids().iter().any(|i| self.txs_by_input.contains_key(i))
                 }
+                // `validate_transaction` refused it already.
+                Transaction::Bond(_) => true,
             };
             if already_present { continue; }
 
             match tx {
+                Transaction::Bond(_) => {}
                 Transaction::Commit { commitment, spam_nonce } => {
                     if let Ok(zeros) = crate::core::transaction::evaluate_commit_pow(&commitment, spam_nonce, state) {
                         let arc_tx = Arc::new(Transaction::Commit { commitment, spam_nonce });
@@ -513,8 +543,54 @@ impl Mempool {
         }
 
         if restored > 0 {
-            // Enforce capacity after bulk restore to prevent unbounded growth.
             self.prune_invalid(state);
+            // `prune_invalid` drops what no longer applies; the caps are
+            // separate, and a deep reorg can restore more than they allow.
+            self.enforce_capacity();
+        }
+    }
+
+    /// Brings both pools back within their caps, evicting the weakest commits
+    /// (fewest leading zeros) and the cheapest reveals (lowest fee rate) —
+    /// the same victims [`add`](Self::add) chooses when a pool is full.
+    pub fn enforce_capacity(&mut self) {
+        while self.commits.len() > MAX_PENDING_COMMITS {
+            let Some(&(pow, comm)) = self.commits_by_pow.iter().next() else { break };
+            self.commits_by_pow.remove(&(pow, comm));
+            self.commits.remove(&comm);
+        }
+        while self.reveals.len() > MAX_MEMPOOL_REVEALS || self.current_reveal_bytes > MAX_MEMPOOL_BYTES {
+            let Some(&(_, id)) = self.reveals_by_fee.iter().next() else { break };
+            self.remove_reveal_internal(&id);
+        }
+    }
+
+    /// Evicts reveals near the top of the fee order that `state` would not
+    /// take: each is applied, without its signatures, to its own copy of
+    /// `state`. Admission (`validate_transaction`) and the apply path are two
+    /// codings of the rules, and a transaction one admits and the other
+    /// refuses is never mined, so it never pays its fee and never leaves
+    /// unless something removes it. Only the first [`TEMPLATE_REVEAL_SCAN`]
+    /// are checked: those are the ones a block template looks at.
+    ///
+    /// Each transaction is tried against the tip alone, never after another
+    /// pending one, so one that only conflicts inside a block stays.
+    pub fn evict_unappliable(&mut self, state: &State) {
+        let doomed: Vec<[u8; 32]> = self
+            .reveals_by_fee
+            .iter()
+            .rev()
+            .take(TEMPLATE_REVEAL_SCAN)
+            .filter_map(|&(_, id)| {
+                let tx = &self.reveals.get(&id)?.tx;
+                let mut scratch = state.clone();
+                crate::core::transaction::apply_transaction_no_sig_check(&mut scratch, tx)
+                    .is_err()
+                    .then_some(id)
+            })
+            .collect();
+        for id in doomed {
+            self.remove_reveal_internal(&id);
         }
     }
 
@@ -725,6 +801,8 @@ impl Mempool {
         }).map(|(&id, _)| id).collect();
 
         for id in expired { self.remove_reveal_internal(&id); }
+
+        self.evict_unappliable(state);
     }
 
     /// Scans the mempool and removes any transactions that are no longer valid
@@ -742,6 +820,12 @@ impl Mempool {
         // `evaluate_commit_pow` is very fast (max 1000 hashes), safe for main thread.
         let commits_to_remove: Vec<[u8; 32]> = self.commits.iter().filter(|(_, entry)| {
                 match entry.0.as_ref() {
+                    // Already in the chain: a block took it. Only
+                    // `prune_on_new_block` removed these, and blocks that
+                    // arrive through sync or a reorg never pass through it,
+                    // so mined commits stayed here for the whole PoW window,
+                    // filling the pool and raising everyone's required PoW.
+                    Transaction::Commit { commitment, .. } if state.commitments.contains(commitment) => true,
                     Transaction::Commit { commitment, spam_nonce } => {
                         crate::core::transaction::evaluate_commit_pow(commitment, *spam_nonce, state).is_err()
                     }
@@ -762,6 +846,10 @@ impl Mempool {
                 match &*mempool_tx.tx {
                     Transaction::Reveal { inputs, outputs, salt, .. } | Transaction::Consolidate { inputs, outputs, salt, .. } => {
                         if inputs.iter().any(|i| !state.coins.contains(&i.coin_id())) {
+                            return true;
+                        }
+                        // Admitted before admission required two inputs.
+                        if matches!(&*mempool_tx.tx, Transaction::Consolidate { .. }) && inputs.len() < 2 {
                             return true;
                         }
                         // Admitted before coinbase maturity activated, invalid
@@ -802,6 +890,8 @@ impl Mempool {
         for id in reveals_to_remove {
             self.remove_reveal_internal(&id);
         }
+
+        self.evict_unappliable(state);
     }
 }
 
@@ -879,6 +969,7 @@ mod tests {
             chain_mmr: crate::core::mmr::MerkleMountainRange::new(),
             burned_wots: UtxoAccumulator::new(),
             coinbase_window: Default::default(),
+            bonds: Default::default(),
         }
     }
 
@@ -892,7 +983,7 @@ mod tests {
             crate::core::transaction::MIN_COMMIT_POW_BITS,
             height,
             [0u8; 32],
-        )
+        ).expect("a nonce at test difficulty")
     }
 
     fn mine_commit_nonce(commitment: &[u8; 32]) -> u64 {
@@ -1028,7 +1119,7 @@ mod tests {
                 // Exactly the escalated requirement for a full pool, tracking the
         // fast-mining gate instead of hardcoding it.
         let required = mp.required_commit_pow();
-        let n = crate::core::transaction::mine_pow(&extra, required, 0, [0u8; 32]);
+        let n = crate::core::transaction::mine_pow(&extra, required, 0, [0u8; 32]).expect("a nonce at test difficulty");
 
         let tx = Transaction::Commit { commitment: extra, spam_nonce: n };
         // High-PoW commit should evict one of the zero-PoW dummies.
@@ -1040,7 +1131,7 @@ mod tests {
         // Base-valid, but below the pool's escalated requirement.
         let bad_commitment = hash(b"bad");
         let bad_n = crate::core::transaction::mine_pow(
-            &bad_commitment, crate::core::transaction::MIN_COMMIT_POW_BITS, 0, [0u8; 32]);
+            &bad_commitment, crate::core::transaction::MIN_COMMIT_POW_BITS, 0, [0u8; 32]).expect("a nonce at test difficulty");
         let bad_tx = Transaction::Commit { commitment: bad_commitment, spam_nonce: bad_n };
         let err = mp.add(bad_tx, &state, &std::collections::HashMap::new()).unwrap_err();
         assert!(err.to_string().contains("Mempool is busy"));
@@ -1065,7 +1156,7 @@ mod tests {
         let commitment = crate::core::types::hash(b"equal pow");
         // Base-valid, but below the escalated requirement for a full pool.
         let n = crate::core::transaction::mine_pow(
-            &commitment, crate::core::transaction::MIN_COMMIT_POW_BITS, 0, [0u8; 32]);
+            &commitment, crate::core::transaction::MIN_COMMIT_POW_BITS, 0, [0u8; 32]).expect("a nonce at test difficulty");
         let tx = Transaction::Commit { commitment, spam_nonce: n };
 
         let err = mp.add(tx, &state, &std::collections::HashMap::new()).unwrap_err();
@@ -1230,7 +1321,7 @@ mod tests {
         // 2. Try to add one more with a bad nonce
         let extra = crate::core::types::hash(b"one more");
         let n = crate::core::transaction::mine_pow(
-            &extra, crate::core::transaction::MIN_COMMIT_POW_BITS, 0, [0u8; 32]);
+            &extra, crate::core::transaction::MIN_COMMIT_POW_BITS, 0, [0u8; 32]).expect("a nonce at test difficulty");
         let tx = Transaction::Commit { commitment: extra, spam_nonce: n };
 
         let err = mp.add(tx, &state, &std::collections::HashMap::new()).unwrap_err();
@@ -1415,5 +1506,56 @@ mod tests {
 
         mp.re_add(vec![tx], &state);
         assert_eq!(mp.len(), 1, "Valid reorg reveal must be restored");
+    }
+
+    /// Fills the commit pool directly: `n` commits, the i-th with `pow(i)`
+    /// leading zeros (no real proof of work needed to test the bookkeeping).
+    fn pool_of(n: usize, pow: impl Fn(usize) -> u32) -> Mempool {
+        let mut mp = Mempool::new();
+        for i in 0..n {
+            let c = hash(&(i as u64).to_le_bytes());
+            mp.commits.insert(c, (Arc::new(Transaction::Commit { commitment: c, spam_nonce: 0 }), 0));
+            mp.commits_by_pow.insert((pow(i), c));
+        }
+        mp
+    }
+
+    /// Audit M11: a full pool admits only commits stronger than its weakest,
+    /// so that is what it advertises.
+    #[test]
+    fn a_full_pool_advertises_what_admission_needs() {
+        assert_eq!(pool_of(10, |_| 30).required_commit_pow(), Mempool::calculate_required_pow(10));
+        let full = pool_of(MAX_PENDING_COMMITS, |_| 30);
+        assert_eq!(full.required_commit_pow(), 31);
+        let weak = pool_of(MAX_PENDING_COMMITS, |i| if i == 0 { 2 } else { 40 });
+        assert_eq!(weak.required_commit_pow(), Mempool::calculate_required_pow(MAX_PENDING_COMMITS));
+    }
+
+    /// Audit M9: `re_add` may overfill the pools; the caps then hold, and the
+    /// weakest commits go.
+    #[test]
+    fn enforce_capacity_trims_the_weakest_commits() {
+        let mut mp = pool_of(MAX_PENDING_COMMITS + 7, |i| 20 + (i % 13) as u32);
+        mp.enforce_capacity();
+        assert_eq!(mp.commits.len(), MAX_PENDING_COMMITS);
+        assert_eq!(mp.commits_by_pow.len(), MAX_PENDING_COMMITS);
+        assert!(mp.commits_by_pow.iter().all(|(_, c)| mp.commits.contains_key(c)));
+    }
+
+    /// Audit M9: a commit a block has taken leaves the pool at the next
+    /// prune, whichever path the block came by.
+    #[test]
+    fn prune_invalid_drops_mined_commits() {
+        let mut state = empty_state();
+        let mined = hash(b"mined commit");
+        let nonce = mine_commit_nonce(&mined);
+        let mut mp = Mempool::new();
+        mp.force_add_commit(mined, nonce, Transaction::Commit { commitment: mined, spam_nonce: nonce });
+        mp.prune_invalid(&state);
+        assert_eq!(mp.commits.len(), 1, "still pending while unmined");
+        state.commitments.insert(mined, false);
+        mp.prune_invalid(&state);
+        assert!(mp.commits.is_empty(), "gone once mined");
+        assert!(mp.commits_by_pow.is_empty());
     }
 }

@@ -195,6 +195,11 @@ pub struct Meta {
     /// The backfill needed a block this node does not have (pruned history):
     /// `height + 1`, or 0 for none.
     pub missing: u64,
+    /// Subsidy the schedule allowed that blocks did not issue (bonded PoW,
+    /// from `REGISTER_HEIGHT`): the sum of `block_reward(h) + fees − coinbase`.
+    /// Read as 0 from an index written before it existed, which is right:
+    /// every earlier block issued its full reward.
+    pub unissued: u64,
 }
 
 impl Meta {
@@ -226,11 +231,12 @@ impl Meta {
             anomalies: u("anomalies")?,
             stale: u("stale")? != 0,
             missing: u("missing")?,
+            unissued: u("unissued")?,
         })
     }
 
     fn write(&self, t: &mut Table<&'static str, &'static [u8]>) -> Result<()> {
-        let fields: [(&str, u64); 11] = [
+        let fields: [(&str, u64); 12] = [
             ("version", self.version),
             ("next", self.next),
             ("chain_len", self.chain_len),
@@ -242,6 +248,7 @@ impl Meta {
             ("anomalies", self.anomalies),
             ("stale", self.stale as u64),
             ("missing", self.missing),
+            ("unissued", self.unissued),
         ];
         for (key, value) in fields {
             t.insert(key, value.to_le_bytes().as_slice())?;
@@ -339,7 +346,7 @@ fn flows(batch: &Batch) -> Vec<(u32, [u8; 32], u64, u64)> {
     };
     for (i, tx) in batch.transactions.iter().enumerate() {
         let (inputs, outputs) = match tx {
-            Transaction::Commit { .. } => continue,
+            Transaction::Commit { .. } | Transaction::Bond(_) => continue,
             Transaction::Reveal { inputs, outputs, .. } | Transaction::Consolidate { inputs, outputs, .. } => (inputs, outputs),
         };
         for input in inputs {
@@ -370,6 +377,8 @@ fn tx_ids(batch: &Batch) -> Vec<(u8, [u8; 32], u32)> {
                 let outs: Vec<[u8; 32]> = outputs.iter().map(|o| o.hash_for_commitment()).collect();
                 (1, crate::core::types::compute_commitment(&ins, &outs, salt), i as u32)
             }
+            // Bond transactions sit by their fold item, under their own kind.
+            Transaction::Bond(b) => (2, crate::core::bonds::commit_hash(b), i as u32),
         })
         .collect()
 }
@@ -513,7 +522,7 @@ impl<'t> Writer<'t> {
     fn apply(&mut self, m: &mut Meta, batch: &Batch) -> Result<()> {
         for tx in &batch.transactions {
             let (inputs, outputs) = match tx {
-                Transaction::Commit { .. } => continue,
+                Transaction::Commit { .. } | Transaction::Bond(_) => continue,
                 Transaction::Reveal {
                     inputs, outputs, ..
                 }
@@ -547,11 +556,14 @@ impl<'t> Writer<'t> {
         for cb in &batch.coinbase {
             self.add_coin(m, &cb.coin_id(), &cb.address, cb.value)?;
         }
+        m.unissued = m.unissued.saturating_add(block_unissued(m.next, batch));
         Ok(())
     }
 
     /// Exactly undo [`Writer::apply`] for the same block, in reverse order.
     fn unapply(&mut self, m: &mut Meta, batch: &Batch) -> Result<()> {
+        // `rewind` unapplies the block at `next - 1`.
+        m.unissued = m.unissued.saturating_sub(block_unissued(m.next.saturating_sub(1), batch));
         for cb in batch.coinbase.iter().rev() {
             if cb.value > 0 && !self.remove_coin(m, &cb.coin_id())? {
                 m.anomalies += 1;
@@ -559,7 +571,7 @@ impl<'t> Writer<'t> {
         }
         for tx in batch.transactions.iter().rev() {
             let (inputs, outputs) = match tx {
-                Transaction::Commit { .. } => continue,
+                Transaction::Commit { .. } | Transaction::Bond(_) => continue,
                 Transaction::Reveal {
                     inputs, outputs, ..
                 }
@@ -595,6 +607,18 @@ impl<'t> Writer<'t> {
         }
         Ok(())
     }
+}
+
+/// What the block at `height` left unissued: its scheduled reward and fees
+/// less its coinbase. Zero before bonded PoW, where consensus required the
+/// coinbase to be exactly that.
+fn block_unissued(height: u64, batch: &Batch) -> u64 {
+    if height < crate::core::bonded_pow::REGISTER_HEIGHT {
+        return 0;
+    }
+    let fees = batch.transactions.iter().fold(0u64, |a, tx| a.saturating_add(tx.fee()));
+    let coinbase = batch.coinbase.iter().fold(0u64, |a, cb| a.saturating_add(cb.value));
+    crate::core::block_reward(height).saturating_add(fees).saturating_sub(coinbase)
 }
 
 /// The batch stored at `height`, read inside `txn` (so a write in progress sees

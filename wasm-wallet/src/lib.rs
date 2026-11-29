@@ -139,7 +139,9 @@ pub fn compute_coin_id_hex(address_hex: &str, value: u64, salt_hex: &str) -> Str
 /// ```text
 /// Pre:  true
 /// Post: result = mine_pow(commitment, required_pow, target_height, header_hash) if hex valid
-///       result = 0 if commitment_hex invalid
+///       result = 0 if commitment_hex invalid, or if no 32-bit nonce works
+///                under this anchor (possible from 30 bits; the node refuses
+///                nonce 0 and the next block's header is a fresh space)
 /// ```
 ///
 /// ```zed
@@ -165,7 +167,7 @@ pub fn mine_commitment_pow(commitment_hex: &str, required_pow: u32, target_heigh
     let mut header_hash = [0u8; 32];
     let _ = hex::decode_to_slice(header_hash_hex, &mut header_hash); // Ignore error, leaves as zeroes
 
-    midstate::core::transaction::mine_pow(&commitment, required_pow, target_height, header_hash)
+    midstate::core::transaction::mine_pow(&commitment, required_pow, target_height, header_hash).unwrap_or(0)
 }
 
 // ─── Solo Mining: Hot-Loop Nonce Search ─────────────────────────────────────

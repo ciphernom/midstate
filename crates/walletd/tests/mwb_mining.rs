@@ -159,6 +159,7 @@ async fn a_wallet_registers_its_bond_and_merge_mines_mdw_with_it() {
         owner_next_leaf: 0,
         seen_live: true,
         bond_file: Some(file),
+        pool: None,
         reg: RegStatus { phase: "ready".into(), ..status },
     };
     assert_eq!(bond_coin(&record), coin);

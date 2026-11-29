@@ -31,8 +31,13 @@ What tokens force:
   behind. A permit copied out of the mempool and used first has already set
   the allowance, so a failed permit is passed over and the transfer decides.
 * **The fill bond is in USDC**, so it is weighed against the escrow like for
-  like (the wallet's one-tenth rule). Bids that ask no bond can be filled by
-  a seller holding no USDC.
+  like (the wallet's one-tenth rule). A bid asks at least 1% of its escrow
+  (`MIN_BOND_DIVISOR`; under 100 units that rounds to none), so a free
+  reservation cannot freeze it. A lapsed reservation's bond stays in the
+  contract (`forfeitedBonds`) rather than going to the bidder, who could
+  otherwise earn it by never claiming the MDS the seller locked.
+* **Hashlocks are spent per bidder.** Copying a pending `createBid`'s
+  hashlock uses up nobody else's.
 * **A token that delivers less than asked is refused** (a fee on transfer),
   and one that answers `false` is a failed transfer, not a payment.
 

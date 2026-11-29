@@ -230,6 +230,12 @@ pub struct Node {
     /// High-priority queue for MEV Bounty Hunter transactions. (Commit, Reveal) pairs.
     /// Bypasses mempool validation to guarantee inclusion in the next mined block.
     bounty_queue: VecDeque<(Transaction, Transaction)>,
+    /// Bonded PoW: the key this node signs bonded blocks with (`--bond-key`).
+    bond_key: Option<crate::bond_node::BondKey>,
+    /// Bonded PoW: registrations and delegations waiting for a block.
+    bond_pool: crate::bond_node::BondPool,
+    /// The bond pool changed since it was last written to disk.
+    bond_pool_dirty: bool,
 }
 
 #[derive(Clone)]
@@ -240,6 +246,9 @@ pub struct NodeHandle {
     /// Mempool snapshot with each transaction's arrival time (unix secs),
     /// refreshed every UI tick. Timestamps feed the explorer's age display.
     mempool_txs: Arc<RwLock<Vec<(Transaction, u64)>>>,
+    /// What the mempool asks of a commit's proof of work now
+    /// (`Mempool::required_commit_pow`), refreshed every UI tick.
+    commit_pow: Arc<std::sync::atomic::AtomicU32>,
     peer_addrs: Arc<RwLock<Vec<String>>>,
     webrtc_addrs: Arc<RwLock<Vec<String>>>, 
     pub tx_sender: tokio::sync::mpsc::Sender<NodeCommand>,
@@ -259,10 +268,18 @@ pub struct NodeHandle {
     /// hashpower on already-superseded heights.
     is_syncing: Arc<AtomicBool>,
      pub sync_progress: Arc<RwLock<(bool, String, u64, u64)>>,
+    /// Bonded PoW: the bond pool, refreshed every UI tick.
+    bond_ops: Arc<RwLock<Vec<crate::core::bonds::BondTx>>>,
+    /// Bonded PoW: this node's mining key root while it has leaves left.
+    mining_root: Arc<RwLock<Option<[u8; 32]>>>,
 }
 
 pub enum NodeCommand {
     SubmitMinedBlock(Batch, Option<tokio::sync::oneshot::Sender<Result<(), String>>>),
+    /// Bonded PoW: queue and relay a bond registration or delegation.
+    SubmitBondOp(crate::core::bonds::BondTx, tokio::sync::oneshot::Sender<Result<(), String>>),
+    /// Bonded PoW: sign bonded blocks with this mining key from now on.
+    LoadBondKey(std::path::PathBuf, tokio::sync::oneshot::Sender<Result<[u8; 32], String>>),
     SendTransaction(Transaction),
     SubmitMixTransaction { mix_id: [u8; 32], tx: Transaction },
     // High-priority MEV transaction injection (bypasses mempool validation)
@@ -495,6 +512,13 @@ impl NodeHandle {
 
     /// Commits waiting in the mempool: the count its admission work goes by
     /// (`Mempool::required_commit_pow`). Counted in place, nothing cloned.
+    /// The proof of work a new commit needs to be admitted now: the curve
+    /// over the pool's size, and when the pool is full one bit more than its
+    /// weakest commit (`Mempool::required_commit_pow`).
+    pub fn required_commit_pow(&self) -> u32 {
+        self.commit_pow.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub async fn pending_commits(&self) -> usize {
         self.mempool_txs
             .read()
@@ -508,6 +532,44 @@ impl NodeHandle {
         let size = *self.mempool_size.read().await;
         let txs = self.mempool_txs.read().await.iter().map(|(t, _)| t.clone()).collect();
         (size, txs)
+    }
+
+    /// Bonded PoW: the queued bond operations.
+    pub async fn bond_ops(&self) -> Vec<crate::core::bonds::BondTx> {
+        self.bond_ops.read().await.clone()
+    }
+
+    /// Bonded PoW: this node's mining key root, while it has leaves left.
+    pub async fn mining_root(&self) -> Option<[u8; 32]> {
+        *self.mining_root.read().await
+    }
+
+    /// Queue a bond registration or delegation for the next blocks and relay
+    /// it. Checked against the tip before it is queued.
+    pub async fn submit_bond_op(&self, op: crate::core::bonds::BondTx) -> Result<()> {
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        self.tx_sender
+            .try_send(NodeCommand::SubmitBondOp(op, ack_tx))
+            .map_err(|e| anyhow::anyhow!("Node is currently overloaded: {}", e))?;
+        match tokio::time::timeout(std::time::Duration::from_secs(10), ack_rx).await {
+            Ok(Ok(r)) => r.map_err(|e| anyhow::anyhow!(e)),
+            Ok(Err(_)) => anyhow::bail!("node dropped the bond operation"),
+            Err(_) => anyhow::bail!("bond operation timed out"),
+        }
+    }
+
+    /// Sign bonded blocks with the mining key file at `path` from now on, in
+    /// place of any key the node has (`Node::set_bond_key`). Returns its root.
+    pub async fn load_bond_key(&self, path: std::path::PathBuf) -> Result<[u8; 32]> {
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        self.tx_sender
+            .try_send(NodeCommand::LoadBondKey(path, ack_tx))
+            .map_err(|e| anyhow::anyhow!("Node is currently overloaded: {}", e))?;
+        match tokio::time::timeout(std::time::Duration::from_secs(30), ack_rx).await {
+            Ok(Ok(r)) => r.map_err(|e| anyhow::anyhow!(e)),
+            Ok(Err(_)) => anyhow::bail!("node dropped the mining key"),
+            Err(_) => anyhow::bail!("loading the mining key timed out"),
+        }
     }
 
     /// Like [`get_mempool_info`](Self::get_mempool_info), but pairs each
@@ -853,7 +915,8 @@ pub fn scan_mss_index(&self, master_pk: &[u8; 32], start: u64, end: u64) -> Resu
 ///
 /// - **Self-validating against unverified input.** An attacker cannot inflate
 ///   another key's counter without an auth path that folds to that key's root,
-///   i.e. a Merkle second preimage.
+///   i.e. a Merkle second preimage — provided leaf_index is bounded by the
+///   auth path's capacity: the fold reads only its low bits.
 /// - **Bounded work per signature.** `MssSignature::from_bytes` rejects
 ///   `auth_len > MAX_HEIGHT`, so each recovery folds at most `MAX_HEIGHT` hashes.
 ///   Note this runs per `/mss_state` call over the whole mempool and that
@@ -875,11 +938,33 @@ pub fn scan_txs_for_mss_index(txs: &[Transaction], master_pk: &[u8; 32]) -> u64 
                 let Witness::ScriptInputs(items) = witness;
                 vec![items]
             }
+            // Bond signatures: an owner's registration or delegation, or a
+            // seal's mining signature.
+            Transaction::Bond(b) => {
+                use crate::core::bonds::BondTx;
+                let sig = match b {
+                    BondTx::Register { owner_sig, .. } | BondTx::Delegate { owner_sig, .. } => owner_sig,
+                    BondTx::Seal { sig, .. } => sig,
+                };
+                if let Ok(sig) = mss::MssSignature::from_bytes(sig) {
+                    let capacity = 1u64.checked_shl(sig.auth_path.len() as u32).unwrap_or(u64::MAX);
+                    if sig.leaf_index < capacity && &mss::recover_master_pk(&sig) == master_pk {
+                        max_idx = max_idx.max(sig.leaf_index.saturating_add(1));
+                    }
+                }
+                continue;
+            }
             _ => continue,
         };
         for stack in stacks {
             for sig in mss::mss_sigs_in_stack(stack) {
-                if &mss::recover_master_pk(&sig) == master_pk {
+                // `recover_master_pk` folds on the low bits of leaf_index
+                // only, so a copied signature with its leaf_index raised
+                // still lands on the victim's key. `mss::verify` refuses
+                // leaf_index >= 2^auth_len; refuse it here too, as the chain
+                // index does (`Storage::burn_batch_addresses`).
+                let capacity = 1u64.checked_shl(sig.auth_path.len() as u32).unwrap_or(u64::MAX);
+                if sig.leaf_index < capacity && &mss::recover_master_pk(&sig) == master_pk {
                     max_idx = max_idx.max(sig.leaf_index.saturating_add(1));
                 }
             }
@@ -935,6 +1020,9 @@ pub enum BlockTemplateError {
 struct TemplatePrefix {
     candidate: State,
     transactions: Vec<Transaction>,
+    /// Bonded PoW, from `REGISTER_HEIGHT`: the bond tail at the end of
+    /// `transactions` and the payout it decides.
+    bonds: Option<crate::bond_node::BondTail>,
     total_fees: u64,
     height: u64,
     target: [u8; 32],
@@ -948,6 +1036,7 @@ fn build_template_prefix(
     state: &State,
     mempool_txs: Vec<Transaction>,
     bounty_txs: Vec<(Transaction, Transaction)>,
+    bond_ctx: crate::bond_node::TemplateBonds<'_>,
 ) -> TemplatePrefix {
     let mut candidate = state.clone();
     let v2 = crate::core::types::is_v2_at(candidate.height);
@@ -985,6 +1074,8 @@ fn build_template_prefix(
         match tx {
             Transaction::Commit { .. } => pending_commits.push(tx),
             Transaction::Reveal { .. } | Transaction::Consolidate { .. } => pending_reveals.push(tx),
+            // Never in the mempool: bond operations come from the bond pool.
+            Transaction::Bond(_) => {}
         }
     }
 
@@ -1002,7 +1093,14 @@ fn build_template_prefix(
     // Let's not include reused addresses in the block templates either!
     let mut block_wots_keys = std::collections::HashSet::new();
 
-    for tx in pending_reveals.into_iter().take(crate::core::MAX_BATCH_REVEALS) {
+    // The reveal limit counts what the block INCLUDES, not what it looks at.
+    // Taking the first MAX_BATCH_REVEALS candidates and filtering afterwards
+    // let 500 unappliable transactions at the top of the fee order empty
+    // every block of reveals. The scan stays bounded, and the mempool evicts
+    // what fails against the tip (`Mempool::evict_unappliable`).
+    let mut included_reveals = 0usize;
+    for tx in pending_reveals.into_iter().take(crate::mempool::TEMPLATE_REVEAL_SCAN) {
+        if included_reveals >= crate::core::MAX_BATCH_REVEALS { break; }
         let tx_bytes = bincode::serialized_size(&tx).unwrap_or(0) as u64;
         if current_bytes + tx_bytes > MAX_BLOCK_BYTES { continue; }
 
@@ -1060,6 +1158,7 @@ fn build_template_prefix(
 
         // 3. Try to apply the transaction
         if apply_transaction(&mut candidate, &tx).is_ok() {
+            included_reveals += 1;
             // 4. It succeeded! Now update all the tracking variables
             match &tx {
                 Transaction::Reveal { inputs, outputs, .. } => {
@@ -1085,9 +1184,21 @@ fn build_template_prefix(
         }
     }
 
+    // Bonded PoW: operations and the seal close every block from
+    // REGISTER_HEIGHT. They only join the midstate here; their rules ran in
+    // `bond_tail`.
+    let bonds = crate::bond_node::bond_tail(&candidate, bond_ctx, MAX_BLOCK_BYTES.saturating_sub(current_bytes));
+    if let Some(tail) = &bonds {
+        for tx in &tail.txs {
+            apply_transaction(&mut candidate, tx).expect("a bond transaction only joins the midstate");
+            transactions.push(tx.clone());
+        }
+    }
+
     TemplatePrefix {
         candidate,
         transactions,
+        bonds,
         total_fees,
         height,
         target,
@@ -1118,7 +1229,11 @@ fn finish_template(
 
     // ── Coinbase validation ──────────────────────────────────────────────
 
-    let reward = block_reward(height);
+    // From REGISTER_HEIGHT the caller's outputs carry the producer's share
+    // (the bonded split, less any royalty) plus fees; the royalty outputs
+    // are the node's to add.
+    let scheduled = block_reward(height);
+    let reward = prefix.bonds.as_ref().map_or(scheduled, |t| t.prepared.payout.producer());
     let expected_total = reward + total_fees;
     let mut coinbase = Vec::with_capacity(req.coinbase.len());
     let mut coinbase_total: u64 = 0;
@@ -1143,6 +1258,13 @@ fn finish_template(
             block_reward: reward,
             total_fees,
         });
+    }
+
+    // The royalty outputs go after the caller's first output: a pool's
+    // first output (its share root) stays first, and its last (Midwimble's
+    // merge commitment) stays last.
+    if let Some(tail) = &prefix.bonds {
+        coinbase = crate::core::bonds::with_royalty(coinbase, &tail.prepared.royalty);
     }
 
     // ── Fold coinbase into midstate, then absorb state_root ──────────────
@@ -1195,6 +1317,7 @@ fn finish_template(
         state_root,
     };
 
+    let tail = prefix.bonds.as_ref();
     Ok(crate::rpc::types::BlockTemplateResponse {
         mining_midstate: hex::encode(mining_hash),
         target:          hex::encode(target),
@@ -1204,6 +1327,10 @@ fn finish_template(
         block_reward: reward,
         height,
         pow: crate::core::types::pow_algo_at(height).name().to_string(),
+        scheduled_reward: scheduled,
+        royalty: tail.map_or(0, |t| t.prepared.payout.paid_royalty()),
+        unissued: tail.map_or(0, |t| t.prepared.payout.unissued() as u64),
+        mining_bond: tail.and_then(|t| t.prepared.plan.mine).map(|m| hex::encode(m.bond_id)),
     })
 }
 
@@ -1215,10 +1342,11 @@ pub fn build_block_template_inner(
     state: &State,
     mempool_txs: Vec<Transaction>,
     req: &crate::rpc::types::BlockTemplateRequest,
+    bond_ctx: crate::bond_node::TemplateBonds<'_>,
 ) -> Result<crate::rpc::types::BlockTemplateResponse, BlockTemplateError> {
     // Pass an empty vec for the bounty_txs since this is a test/back-compat wrapper.
     // The active node uses `cached_template_prefix` which natively injects the bounties.
-    let prefix = build_template_prefix(state, mempool_txs, Vec::new());
+    let prefix = build_template_prefix(state, mempool_txs, Vec::new(), bond_ctx);
     finish_template(&prefix, req)
 }
 
@@ -1244,6 +1372,9 @@ struct CachedPrefix {
     header_hash: [u8; 32],
     mempool_len: usize,
     bounty_len: usize,
+    /// Bonded PoW: the bond pool's size and the mining key in use.
+    bond_len: usize,
+    mining_root: Option<[u8; 32]>,
     built_at: std::time::Instant,
     prefix: std::sync::Arc<TemplatePrefix>,
 }
@@ -1333,6 +1464,8 @@ impl Node {
         let header_hash = self.state.header_hash;
         let mempool_len = self.mempool.len();
         let bounty_len = self.bounty_queue.len();
+        let bond_len = self.bond_pool.len();
+        let mining_root = self.mining_root();
 
         {
             let cache = TEMPLATE_PREFIX_CACHE.lock().unwrap();
@@ -1341,6 +1474,8 @@ impl Node {
                     && c.header_hash == header_hash
                     && c.mempool_len == mempool_len
                     && c.bounty_len == bounty_len
+                    && c.bond_len == bond_len
+                    && c.mining_root == mining_root
                     && c.built_at.elapsed() < TEMPLATE_CACHE_TTL
                 {
                     return c.prefix.clone();
@@ -1350,7 +1485,12 @@ impl Node {
 
         let mempool_txs = self.mempool.transactions_cloned();
         let bounty_txs: Vec<_> = self.bounty_queue.iter().cloned().collect();
-        let prefix = std::sync::Arc::new(build_template_prefix(&self.state, mempool_txs, bounty_txs));
+        let bond_ctx = crate::bond_node::TemplateBonds {
+            ops: self.bond_pool.ops(),
+            mining_root,
+            legacy: crate::core::bonded_pow::LEGACY_BONDS,
+        };
+        let prefix = std::sync::Arc::new(build_template_prefix(&self.state, mempool_txs, bounty_txs, bond_ctx));
 
         let mut cache = TEMPLATE_PREFIX_CACHE.lock().unwrap();
         *cache = Some(CachedPrefix {
@@ -1358,10 +1498,101 @@ impl Node {
             header_hash,
             mempool_len,
             bounty_len,
+            bond_len,
+            mining_root,
             built_at: std::time::Instant::now(),
             prefix: prefix.clone(),
         });
         prefix
+    }
+
+    /// Bonded PoW: the root of this node's mining key, while it has leaves.
+    fn mining_root(&self) -> Option<[u8; 32]> {
+        self.bond_key.as_ref().filter(|k| k.remaining() > 0).map(|k| k.root())
+    }
+
+    /// Bonded PoW: load the mining key this node signs bonded blocks with.
+    /// The chain's leaf index moves its counter up if the file is behind.
+    pub fn set_bond_key(&mut self, path: &std::path::Path) -> Result<()> {
+        let mut key = crate::bond_node::BondKey::load(path)?;
+        let seen = self.storage.query_mss_leaf_index(&key.root()).unwrap_or(0);
+        key.advance_to(seen)?;
+        tracing::info!(
+            "bond mining key {} loaded: {} of {} signatures left",
+            hex::encode(key.root()),
+            key.remaining(),
+            key.remaining() + key.next_leaf()
+        );
+        self.bond_key = Some(key);
+        Ok(())
+    }
+
+    /// Bonded PoW: sign a solved block's seal with this node's mining key,
+    /// when the seal names a bond delegated to it. Only a block that extends
+    /// the tip and carries valid proof of work is signed, so nobody can make
+    /// the node spend leaves without doing the work.
+    fn sign_solved_block(&mut self, batch: &mut Batch) -> Result<()> {
+        let Some(key) = self.bond_key.as_mut() else {
+            return Ok(());
+        };
+        let Some(Transaction::Bond(crate::core::bonds::BondTx::Seal { mine: Some(m), sig, .. })) = batch.transactions.last() else {
+            return Ok(());
+        };
+        if !sig.is_empty() || batch.prev_header_hash != self.state.header_hash {
+            return Ok(());
+        }
+        let delegated = self.state.bonds.records.get(&m.bond_id).and_then(|r| r.mining_root);
+        if delegated != Some(key.root()) {
+            return Ok(());
+        }
+        let mining_hash = crate::core::types::compute_header_hash(&batch.header());
+        crate::core::extension::verify_extension_at(self.state.height, mining_hash, &batch.extension, &self.state.target)?;
+        key.sign_block(batch, self.state.height, &self.state.header_hash)?;
+        if key.remaining() < 1_000 {
+            tracing::warn!(
+                "bond mining key {} has {} signatures left: make a new one and delegate to it",
+                hex::encode(key.root()),
+                key.remaining()
+            );
+        }
+        Ok(())
+    }
+
+    /// Bonded PoW: queue a registration or delegation and relay it. One
+    /// submitted to this node is written to disk at once; one from a peer
+    /// with the next periodic save.
+    fn admit_bond_op(&mut self, op: crate::core::bonds::BondTx, from: Option<PeerId>) -> Result<()> {
+        if self.bond_pool.admit(&self.state, op.clone(), crate::core::bonded_pow::LEGACY_BONDS)? {
+            tracing::info!("bond operation queued ({} waiting)", self.bond_pool.len());
+            self.network.broadcast_except(from, Message::Transaction(Transaction::Bond(op)));
+            self.bond_pool_dirty = true;
+            if from.is_none() {
+                self.flush_bond_pool();
+            }
+        }
+        Ok(())
+    }
+
+    /// Bonded PoW: after a block, drop what it took or made stale.
+    fn refresh_bond_pool(&mut self) {
+        if self.bond_pool.refresh(&self.state, crate::core::bonded_pow::LEGACY_BONDS) {
+            self.bond_pool_dirty = true;
+        }
+    }
+
+    /// Bonded PoW: write the bond pool to disk if it changed since the last
+    /// write (`Storage::save_bond_pool`), off the event loop.
+    fn flush_bond_pool(&mut self) {
+        if !std::mem::take(&mut self.bond_pool_dirty) {
+            return;
+        }
+        let storage = self.storage.clone();
+        let ops = self.bond_pool.ops().to_vec();
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = storage.save_bond_pool(&ops) {
+                tracing::warn!("Failed to persist the bond pool: {}", e);
+            }
+        });
     }
 }
 
@@ -1375,6 +1606,16 @@ pub async fn new(
         banned_peers: HashSet<PeerId>,
         prune: bool,
     ) -> Result<Self> {
+        // Blocks are verified through `walk_hash`, whose code path depends on
+        // the CPU (AES-NI, ARMv8 or software). A miscompiled build or an
+        // unstable overclock that gets it wrong rejects every valid block, so
+        // check the known answers before following the chain at all.
+        if !crate::core::walk::check_golden() {
+            anyhow::bail!(
+                "this CPU computes the Midstate walk incorrectly (its known answers are wrong), so it \
+                 would reject valid blocks. Remove any overclock, or rebuild; `midstate bench-pow` checks every thread."
+            );
+        }
         std::fs::create_dir_all(&data_dir)?;
         let storage = Storage::open(data_dir.join("db"))?;
 
@@ -1671,6 +1912,21 @@ pub async fn new(
 
         let starting_height = state.height; // <-- Extract the u64 before 'state' is moved
 
+        // Bonded PoW: operations queued before a restart, each checked again
+        // against the tip. One mined meanwhile, or made stale, is dropped.
+        let (bond_pool, dropped) = crate::bond_node::BondPool::restore(
+            &state,
+            storage.load_bond_pool().unwrap_or_default(),
+            crate::core::bonded_pow::LEGACY_BONDS,
+        );
+        if !bond_pool.is_empty() || dropped > 0 {
+            tracing::info!(
+                "Bond pool restored: {} operation(s) queued, {} no longer valid",
+                bond_pool.len(),
+                dropped
+            );
+        }
+
         Ok(Self {
             state,
             mempool: Mempool::new(),
@@ -1744,6 +2000,9 @@ pub async fn new(
             light_chat_limits: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             active_burns: HashSet::new(),
             bounty_queue: VecDeque::new(),
+            bond_key: None,
+            bond_pool,
+            bond_pool_dirty: dropped > 0,
         })
     }
 
@@ -2538,6 +2797,9 @@ async fn handle_light_request(
                                 Transaction::Commit { commitment, .. } => {
                                     obj.insert("commitment".to_string(), serde_json::json!(hex::encode(commitment)));
                                 }
+                                Transaction::Bond(b) => {
+                                    obj.insert("commitment".to_string(), serde_json::json!(hex::encode(crate::core::bonds::commit_hash(b))));
+                                }
                             }
                         }
                         Some(v)
@@ -3014,6 +3276,7 @@ pub fn create_handle(&self) -> (NodeHandle, tokio::sync::mpsc::Receiver<NodeComm
             safe_depth: Arc::new(RwLock::new(self.finality.calculate_safe_depth(1e-6))),
             mempool_size: Arc::new(RwLock::new(self.mempool.len())),
             mempool_txs: Arc::new(RwLock::new(self.mempool.transactions_with_meta())),
+            commit_pow: Arc::new(std::sync::atomic::AtomicU32::new(self.mempool.required_commit_pow())),
             peer_addrs: Arc::new(RwLock::new(Vec::new())),
             webrtc_addrs: Arc::new(RwLock::new(Vec::new())),
             tx_sender: tx,
@@ -3028,6 +3291,8 @@ pub fn create_handle(&self) -> (NodeHandle, tokio::sync::mpsc::Receiver<NodeComm
             light_chat_limits: Arc::clone(&self.light_chat_limits),
             is_syncing: Arc::new(AtomicBool::new(false)),
             sync_progress: Arc::new(RwLock::new((false, String::new(), 0, 0))),
+            bond_ops: Arc::new(RwLock::new(self.bond_pool.ops().to_vec())),
+            mining_root: Arc::new(RwLock::new(self.mining_root())),
         };
         (handle, rx)
     }
@@ -3204,6 +3469,8 @@ pub fn create_handle(&self) -> (NodeHandle, tokio::sync::mpsc::Receiver<NodeComm
                     }
                 }
                 _ = save_interval.tick() => {
+                    // Bonded PoW: queued operations, when they changed.
+                    self.flush_bond_pool();
                     // Only if the tip has moved since the last persist. Every
                     // block-application path (mined, sync, reorg, heal) already
                     // saves, so this remains a backstop for one that failed
@@ -3520,6 +3787,9 @@ pub fn create_handle(&self) -> (NodeHandle, tokio::sync::mpsc::Receiver<NodeComm
                     *handle.safe_depth.write().await = current_safe_depth;
                     *handle.mempool_size.write().await = self.mempool.len();
                     *handle.mempool_txs.write().await = self.mempool.transactions_with_meta();
+                    handle.commit_pow.store(self.mempool.required_commit_pow(), std::sync::atomic::Ordering::Relaxed);
+                    *handle.bond_ops.write().await = self.bond_pool.ops().to_vec();
+                    *handle.mining_root.write().await = self.mining_root();
                     *handle.peer_addrs.write().await = self.network.peer_addrs();
                     // Publish sync status so /state can tell pools/miners to pause.
                     // Same definition the StateInfo handler uses internally.
@@ -3713,11 +3983,32 @@ pub fn create_handle(&self) -> (NodeHandle, tokio::sync::mpsc::Receiver<NodeComm
                         NodeCommand::SendMixSign { coordinator, mix_id, input_index, signature } => {
                             self.network.send(coordinator, Message::MixSign { mix_id, input_index, signature });
                         }
-                        NodeCommand::SubmitMinedBlock(batch, ack) => {
+                        NodeCommand::SubmitBondOp(op, ack) => {
+                            let r = self.admit_bond_op(op, None).map_err(|e| e.to_string());
+                            // The submitter reads the queue next (a wallet picks
+                            // its next owner leaf from it): publish it first.
+                            *handle.bond_ops.write().await = self.bond_pool.ops().to_vec();
+                            let _ = ack.send(r);
+                        }
+                        NodeCommand::LoadBondKey(path, ack) => {
+                            let r = self.set_bond_key(&path).map(|()| {
+                                // The miner's template may name a bond of the old key's.
+                                self.cancel_mining();
+                                self.mining_root().unwrap_or_default()
+                            });
+                            *handle.mining_root.write().await = self.mining_root();
+                            let _ = ack.send(r.map_err(|e| format!("{e:#}")));
+                        }
+                        NodeCommand::SubmitMinedBlock(mut batch, ack) => {
                             let height_before = self.state.height;
                             let submitted_hash = batch.extension.final_hash;
 
-                            let inner = self.handle_new_batch(batch, None).await;
+                            // Bonded PoW: a template this node built names its
+                            // bond; the seal is signed once the work is found.
+                            let inner = match self.sign_solved_block(&mut batch) {
+                                Ok(()) => self.handle_new_batch(batch, None).await,
+                                Err(e) => Err(e),
+                            };
 
                             // handle_new_batch returns Ok(()) for most rejection paths (duplicate,
                             // orphan, target mismatch, apply_batch failure). Detect actual landing
@@ -5385,6 +5676,12 @@ pub async fn handle_sync_headers(&mut self, from: PeerId, reply_start: u64, head
         // Grab recent timestamps BEFORE the start of this header chunk for MTP validation
         let mut recent_headers_vec: Vec<u64> = Vec::new();
         let mut links_to_local = false;
+        // The header chain checks each header's target against the one before
+        // it (`verify_header_chain_no_pow`), so the first one's needs our own
+        // block before it. Left unchecked, one header with any target (PoW
+        // for free) was enough to send the node into a fork search and a
+        // state rebuild before the batch itself failed.
+        let mut first_target_ok = true;
 
         if let Some(first_hdr) = all_headers.first() {
             let start_h = first_hdr.height;
@@ -5393,6 +5690,8 @@ pub async fn handle_sync_headers(&mut self, from: PeerId, reply_start: u64, head
                 if let Ok(Some(prev_batch)) = storage.load_batch(start_h - 1) {
                     if prev_batch.extension.final_hash == first_hdr.prev_header_hash {
                         links_to_local = true;
+                        first_target_ok = first_hdr.target
+                            == crate::core::state::calculate_target(start_h, prev_batch.timestamp);
                     }
                 }
             } else {
@@ -5415,7 +5714,10 @@ pub async fn handle_sync_headers(&mut self, from: PeerId, reply_start: u64, head
         }
 
         tokio::spawn(async move {
-            let mut is_valid = true;
+            let mut is_valid = first_target_ok;
+            if !first_target_ok {
+                tracing::warn!("Accumulated header chain's first header has the wrong difficulty target");
+            }
 
             // --- Time Warp Defense 
             if let Err(e) = crate::sync::Syncer::verify_header_chain_no_pow(&all_headers, &recent_headers_vec) {
@@ -5972,6 +6274,12 @@ pub async fn handle_sync_headers(&mut self, from: PeerId, reply_start: u64, head
             return Ok(());
         }
 
+        // Bonded PoW: registrations and delegations go to the bond pool, not
+        // the mempool. They relay at once (no stem phase): a bond is public.
+        if let Transaction::Bond(op) = tx {
+            return self.admit_bond_op(op, from);
+        }
+
         let wots_oracle = self.storage.query_spent_addresses_for_tx(&tx).unwrap_or_default();
 
         let state_clone = self.state.clone();
@@ -6157,6 +6465,11 @@ pub async fn handle_sync_headers(&mut self, from: PeerId, reply_start: u64, head
         }
         // --------------------------------------
 
+        // Bonded PoW: bond operations have no stem phase (`handle_new_transaction`).
+        if let Transaction::Bond(op) = tx {
+            return self.admit_bond_op(op, Some(from));
+        }
+
         // Compute a tx identifier for dedup
         let tx_id = crate::core::types::hash(&bincode::serialize(&tx)?);
 
@@ -6299,14 +6612,17 @@ pub async fn handle_sync_headers(&mut self, from: PeerId, reply_start: u64, head
             // Pre-check: can the alternative chain's work possibly beat ours?
             // FIX: Load full batches to count the Commits so we accurately 
             // calculate the Nakamoto Consensus Commit Bonus.
+            // Each block weighed exactly as `apply_batch` weighs it
+            // (`block_weight`). Re-deriving the commit bonus here without the
+            // cap ranked commit-heavy forks far above what consensus gives
+            // them, so this pre-check could refuse a chain consensus prefers.
+            let commits_in = |b: &Batch| b.transactions.iter()
+                .filter(|tx| matches!(tx, crate::core::Transaction::Commit { .. }))
+                .count() as u64;
             let mut our_work_since_fork = 0u128;
             for h in fork_height..self.state.height {
                 if let Ok(Some(b)) = self.storage.load_batch(h) {
-                    let mut work = crate::core::state::calculate_work(&b.target);
-                    if h >= crate::core::types::COMMIT_WEIGHT_ACTIVATION_HEIGHT {
-                        let commit_count = b.transactions.iter().filter(|tx| matches!(tx, crate::core::Transaction::Commit { .. })).count();
-                        work = work.saturating_add((commit_count as u128) * 16_777_216);
-                    }
+                    let work = crate::core::state::block_weight(h, &b.target, commits_in(&b));
                     our_work_since_fork = our_work_since_fork.saturating_add(work);
                 }
             }
@@ -6314,17 +6630,15 @@ pub async fn handle_sync_headers(&mut self, from: PeerId, reply_start: u64, head
             let mut alt_work = 0u128;
             for (i, b) in alternative_batches.iter().enumerate() {
                 let h = fork_height + i as u64;
-                let mut work = crate::core::state::calculate_work(&b.target);
-                if h >= crate::core::types::COMMIT_WEIGHT_ACTIVATION_HEIGHT {
-                    let commit_count = b.transactions.iter().filter(|tx| matches!(tx, crate::core::Transaction::Commit { .. })).count();
-                    work = work.saturating_add((commit_count as u128) * 16_777_216);
-                }
+                let work = crate::core::state::block_weight(h, &b.target, commits_in(b));
                 alt_work = alt_work.saturating_add(work);
             }
 
-            if alt_work <= our_work_since_fork {
+            // Strictly less: equal work is settled by the midstate tie-break
+            // below, as `choose_best_state` settles it.
+            if alt_work < our_work_since_fork {
                 tracing::debug!(
-                    "Rejecting fork at {}: alt work {} <= our work since fork {}",
+                    "Rejecting fork at {}: alt work {} < our work since fork {}",
                     fork_height, alt_work, our_work_since_fork
                 );
                 return Ok(None);
@@ -6502,15 +6816,17 @@ pub async fn handle_sync_headers(&mut self, from: PeerId, reply_start: u64, head
             headers_before_prev = Some(headers_before_h);
         }
 
-        if candidate_state.depth > self.state.depth {
+        // The canonical rule, as in sync (`choose_best_state`): more work, or
+        // equal work and the lower midstate.
+        if std::ptr::eq(choose_best_state(&candidate_state, &self.state), &candidate_state) {
             tracing::warn!(
-                "REORG DETECTED: Alternative chain has more work (depth {} > {})",
+                "REORG DETECTED: Alternative chain wins fork choice (depth {} vs {})",
                 candidate_state.depth, self.state.depth
             );
             Ok(Some((candidate_state, new_history)))
         } else {
             tracing::debug!(
-                "Rejecting alternative chain: insufficient work (depth {} <= {})",
+                "Rejecting alternative chain: it loses fork choice (depth {} vs {})",
                 candidate_state.depth, self.state.depth
             );
             Ok(None)
@@ -6567,7 +6883,9 @@ pub async fn handle_sync_headers(&mut self, from: PeerId, reply_start: u64, head
         
         // Delete stale snapshots from the abandoned chain
         let _ = self.storage.delete_snapshots_above(fork_height);
-        
+
+        // The abandoned tip, for the cleanup after the write below.
+        let old_tip = self.state.height;
         self.state = new_state;
         while self.chain_history.back().map_or(false, |&(h, _)| h >= fork_height) {
             self.chain_history.pop_back();
@@ -6608,8 +6926,17 @@ pub async fn handle_sync_headers(&mut self, from: PeerId, reply_start: u64, head
         let storage_clone = self.storage.clone();
         let state_clone = self.state.clone();
 
+        // A heavier chain can be shorter. `commit_blocks` overwrites the
+        // heights the new chain has; the abandoned blocks above its tip stay
+        // on disk (with their balance, name, burn and search entries) until
+        // removed here, and the health check would otherwise find the disk
+        // ahead of the state and roll back to a snapshot.
+        let stale_above = (is_actual_reorg && self.state.height < old_tip).then_some(self.state.height);
         let new_history = tokio::task::spawn_blocking(move || -> Result<_> {
             storage_clone.commit_blocks(&abandoned_batches, &new_history, &state_clone)?;
+            if let Some(tip) = stale_above {
+                storage_clone.truncate_chain(tip)?;
+            }
             Ok(new_history)
         }).await.expect("Reorg DB task panicked")?;
 
@@ -6769,6 +7096,15 @@ pub async fn handle_sync_headers(&mut self, from: PeerId, reply_start: u64, head
                     self.chain_history.clear();
                     self.recent_headers.clear();
                     self.sync.set_last_sync_cursor(Some(snap_height));
+                    // A saved or running sync session describes the chain that
+                    // was just discarded: resuming it would ask for blocks
+                    // against the old tip. Start the next sync from here.
+                    if self.sync.has_active_session() {
+                        self.abort_sync_session("rolled back to a snapshot");
+                    }
+                    self.sync.clear_backup(&self.data_dir);
+                    // Pending transactions may spend coins of the dropped blocks.
+                    self.mempool.prune_invalid(&self.state);
                     
                     // Repopulate recent headers
                     let window = crate::core::DIFFICULTY_LOOKBACK as u64;
@@ -6809,11 +7145,11 @@ pub async fn handle_sync_headers(&mut self, from: PeerId, reply_start: u64, head
 
         // Mine spam nonce for the Commit (respecting dynamic mempool difficulty)
         let required_pow = self.mempool.required_commit_pow();
-        let current_height = self.state.height;
-        let header_hash = self.state.header_hash;
+        let tip = self.state.clone();
         let spam_nonce = tokio::task::spawn_blocking(move || {
-            crate::core::transaction::mine_pow(&commitment, required_pow, current_height, header_hash)
-        }).await?;
+            crate::core::transaction::mine_pow_at(&commitment, required_pow, &tip)
+        }).await?
+        .ok_or_else(|| anyhow::anyhow!("no commit nonce at {required_pow} bits under the last few anchors"))?;
 
         let commit_tx = Transaction::Commit { commitment, spam_nonce };
         tracing::info!(
@@ -7079,9 +7415,11 @@ pub async fn handle_sync_headers(&mut self, from: PeerId, reply_start: u64, head
                             Transaction::Reveal { inputs, .. } | Transaction::Consolidate { inputs, .. } => {
                                 for input in inputs { spent_inputs.push(input.coin_id()); }
                             }
+                            Transaction::Bond(_) => {}
                         }
                     }
                     self.mempool.prune_on_new_block(&self.state, &spent_inputs, &mined_commits, &crate::node::extract_spent_addresses(&batch));
+                    self.refresh_bond_pool();
 
                     self.check_pending_bounty_reveals().await;
 
@@ -7438,9 +7776,11 @@ async fn try_apply_orphans(&mut self) {
                             Transaction::Reveal { inputs, .. } | Transaction::Consolidate { inputs, .. } => {
                                 for input in inputs { spent_inputs.push(input.coin_id()); }
                             }
+                            Transaction::Bond(_) => {}
                         }
                     }
                     self.mempool.prune_on_new_block(&self.state, &spent_inputs, &mined_commits, &crate::node::extract_spent_addresses(&batch));
+                    self.refresh_bond_pool();
 
                     self.check_pending_bounty_reveals().await;
 
@@ -7586,7 +7926,10 @@ async fn try_apply_orphans(&mut self) {
             }
         }
 
-        for arc_tx in pending_reveals.into_iter().take(max_reveals) {
+        // Counted on inclusion, as in `build_template_prefix`.
+        let mut included_reveals = 0usize;
+        for arc_tx in pending_reveals.into_iter().take(crate::mempool::TEMPLATE_REVEAL_SCAN) {
+            if included_reveals >= max_reveals { break; }
             let tx = Arc::unwrap_or_clone(arc_tx);
 
             let tx_bytes = bincode::serialized_size(&tx).unwrap_or(0) as u64;
@@ -7607,6 +7950,7 @@ async fn try_apply_orphans(&mut self) {
             }
 
             if let Ok(_) = apply_transaction_no_sig_check(&mut candidate_state, &tx) { 
+                included_reveals += 1;
                 match &tx {
                     Transaction::Reveal { inputs, outputs, .. } => {
                         current_inputs += inputs.len();
@@ -7625,7 +7969,28 @@ async fn try_apply_orphans(&mut self) {
             }
         }
 
-        let coinbase = self.mining.generate_coinbase(pre_mine_height, total_fees, pool_address_bytes);
+        // Bonded PoW: operations and the seal close the block, and the
+        // coinbase carries the bonded split (less any royalty) plus the
+        // royalty outputs.
+        let bond_ctx = crate::bond_node::TemplateBonds {
+            ops: self.bond_pool.ops(),
+            mining_root: self.mining_root(),
+            legacy: crate::core::bonded_pow::LEGACY_BONDS,
+        };
+        let bond_tail = crate::bond_node::bond_tail(&candidate_state, bond_ctx, MAX_BLOCK_BYTES.saturating_sub(current_bytes));
+        let mut producer = block_reward(pre_mine_height);
+        if let Some(tail) = &bond_tail {
+            for tx in &tail.txs {
+                apply_transaction(&mut candidate_state, tx)?;
+                transactions.push(tx.clone());
+            }
+            producer = tail.prepared.payout.producer();
+        }
+
+        let mut coinbase = self.mining.generate_coinbase(pre_mine_height, producer.saturating_add(total_fees), pool_address_bytes);
+        if let Some(tail) = &bond_tail {
+            coinbase = crate::core::bonds::with_royalty(coinbase, &tail.prepared.royalty);
+        }
         for cb in &coinbase {
             let coin_id = cb.coin_id();
             candidate_state.coins.insert(coin_id, v2);
@@ -7778,7 +8143,7 @@ async fn try_apply_orphans(&mut self) {
     /// - **No non-consensus condition may abort application.** Anything optional
     ///   on this path — notifications, metrics, pool reporting — is best-effort
     ///   and must not be able to return `Err` or panic.
-    async fn handle_mined_batch(&mut self, batch: Batch) -> Result<()> {
+    async fn handle_mined_batch(&mut self, mut batch: Batch) -> Result<()> {
         // If state advanced while we were mining, this batch is stale.
         // Don't clear mining_cancel — a new task may already be running.
         if self.state.midstate != batch.prev_midstate {
@@ -7787,6 +8152,9 @@ async fn try_apply_orphans(&mut self) {
         }
 
         self.mining_cancel = None; // This batch is current — task is done
+
+        // Bonded PoW: sign the seal now the work is found.
+        self.sign_solved_block(&mut batch)?;
 
         let pre_mine_height = self.state.height;
 
@@ -7877,8 +8245,8 @@ async fn try_apply_orphans(&mut self) {
                 self.metrics.inc_batches_mined();
                 self.network.broadcast(Message::Batch(batch.clone()));
 
-                let total_fees: u64 = batch.transactions.iter().map(|tx| tx.fee()).sum();
-                self.mining.log_coinbase(pre_mine_height, total_fees);
+                let own_value = self.mining.own_coinbase_value(pre_mine_height, &batch.coinbase);
+                self.mining.log_coinbase(pre_mine_height, own_value);
 
                 let coinbase_value: u64 = batch.coinbase.iter().map(|cb| cb.value).sum();
                 tracing::info!(
@@ -7897,9 +8265,11 @@ async fn try_apply_orphans(&mut self) {
                         Transaction::Reveal { inputs, .. } | Transaction::Consolidate { inputs, .. } => {
                             for input in inputs { spent_inputs.push(input.coin_id()); }
                         }
+                        Transaction::Bond(_) => {}
                     }
                 }
                 self.mempool.prune_on_new_block(&self.state, &spent_inputs, &mined_commits, &crate::node::extract_spent_addresses(&batch));
+                self.refresh_bond_pool();
                 
                 self.check_pending_bounty_reveals().await;
                 
@@ -8433,6 +8803,28 @@ mod tests {
         assert_eq!(max_idx, 5);
     }
 
+    /// Audit H1: `recover_master_pk` folds on the low bits of leaf_index, so a
+    /// copied signature with its index raised by a multiple of the tree size
+    /// still folds to the key. The scan must not count it.
+    #[test]
+    fn scan_txs_for_mss_index_ignores_out_of_range_leaves() {
+        let mut keypair = mss::keygen(&hash(b"inflation victim"), 4).unwrap();
+        let master_pk = keypair.public_key();
+        let mut sig = keypair.sign(&hash(b"a public message")).unwrap();
+        let carrier = |sig: &mss::MssSignature| Transaction::Reveal {
+            inputs: vec![InputReveal { predicate: Predicate::p2pk(&master_pk), value: 1, salt: [7; 32], commitment: None }],
+            witnesses: vec![Witness::sig(sig.to_bytes())],
+            outputs: vec![OutputData::Standard { address: [0xAA; 32], value: 1, salt: [7; 32] }],
+            salt: [0; 32],
+        };
+        assert_eq!(scan_txs_for_mss_index(&[carrier(&sig)], &master_pk), 1);
+        for raised in [1u64 << 4, 1 << 40, u64::MAX - 15] {
+            sig.leaf_index = raised;
+            assert_eq!(mss::recover_master_pk(&sig), master_pk, "the fold still lands on the key");
+            assert_eq!(scan_txs_for_mss_index(&[carrier(&sig)], &master_pk), 0, "leaf {raised} must not count");
+        }
+    }
+
     #[test]
     fn scan_txs_for_mss_index_ignores_other_keys() {
         let seed1 = hash(b"key1");
@@ -8933,7 +9325,7 @@ mod complex_tests {
             crate::core::transaction::MIN_COMMIT_POW_BITS,
             0,
             [0u8; 32],
-        );
+        ).expect("a nonce at test difficulty");
         let valid_tx = Transaction::Commit { commitment: commit_hash, spam_nonce: nonce };
 
         // Block 2 (Height 2->3) contains the transaction
@@ -9044,6 +9436,171 @@ mod complex_tests {
         // Verify the node caught up.
         assert_eq!(node.state.height, 51);
         assert_eq!(node.sync.in_progress, false, "Sync should complete automatically");
+    }
+
+    // ── Bonded PoW ──────────────────────────────────────────────────────
+
+    /// Bonded PoW on a node, on fast-mining's schedule: every block from
+    /// REGISTER_HEIGHT ends with a seal; a registration queued with the node
+    /// lands in its next block; once the bond matures the node's own miner
+    /// mines bonded blocks signed with its key; and a pool's template from
+    /// `/block_template` names the bond, and the node signs the solved block
+    /// when it is submitted.
+    #[cfg(feature = "fast-mining")]
+    #[tokio::test]
+    async fn a_node_mines_bonded_blocks_with_its_key() {
+        use crate::core::bonded_pow as bp;
+        use crate::core::bonds::{BondOpening, BondTx};
+        let dir = tempdir().unwrap();
+        let mut node = create_test_node(dir.path()).await;
+        let key_path = dir.path().join("mining.key");
+        let root = crate::bond_node::BondKey::create(&key_path, 6).unwrap().root();
+        node.set_bond_key(&key_path).unwrap();
+
+        while node.state.height <= bp::REGISTER_HEIGHT {
+            node.try_mine().await.unwrap();
+        }
+        let first = node.storage.load_batch(bp::REGISTER_HEIGHT).unwrap().unwrap();
+        assert!(matches!(first.transactions.last(), Some(Transaction::Bond(BondTx::Seal { mine: None, .. }))));
+        let before = node.storage.load_batch(bp::REGISTER_HEIGHT - 1).unwrap().unwrap();
+        assert!(!before.transactions.iter().any(|t| matches!(t, Transaction::Bond(_))));
+
+        // A bond coin the owner registers, delegated to the node's key.
+        let mut owner = crate::core::mss::keygen(&[3; 32], 2).unwrap();
+        let opening = BondOpening { identifier: [1; 32], unlock_height: 10_000, owner_pk: owner.master_pk, value: 1 << 40, salt: [2; 32] };
+        let id = opening.coin_id();
+        let v2 = crate::core::types::is_v2_at(node.state.height);
+        node.state.coins.insert(id, v2);
+        let until = bp::eligible_until(opening.unlock_height);
+        let op = crate::wallet::bonds::register(&opening, &mut owner, 0, Some(root), until, None).unwrap();
+        node.admit_bond_op(op.clone(), None).unwrap();
+        node.admit_bond_op(op, None).unwrap();
+        assert_eq!(node.bond_pool.len(), 1, "queued once");
+        // The miner may already be on a template from before the coin was
+        // put in the state: start it again.
+        node.cancel_mining();
+        let reg_height = node.state.height;
+        node.try_mine().await.unwrap();
+        assert!(node.state.bonds.records.contains_key(&id), "the next block registered it");
+        assert!(node.bond_pool.is_empty(), "and the pool let it go");
+
+        // Unbonded until it matures, then bonded and signed.
+        while node.state.height < reg_height + bp::WINDOW {
+            node.try_mine().await.unwrap();
+        }
+        let h = node.state.height;
+        node.try_mine().await.unwrap();
+        let mined = node.storage.load_batch(h).unwrap().unwrap();
+        match mined.transactions.last() {
+            Some(Transaction::Bond(BondTx::Seal { mine: Some(m), sig, .. })) => {
+                assert_eq!(m.bond_id, id);
+                assert!(!sig.is_empty(), "signed");
+            }
+            other => panic!("expected a bonded seal, got {other:?}"),
+        }
+        assert_eq!(node.state.bonds.count(&id), 1);
+        assert_eq!(crate::bond_node::peek_key(&key_path).unwrap().next_leaf, 1, "the leaf is on disk");
+        // A second key replaces the first: the node no longer offers the old
+        // root, and the first file is left as it was.
+        let second = dir.path().join("second.key");
+        let root2 = crate::bond_node::BondKey::create(&second, 2).unwrap().root();
+        node.set_bond_key(&second).unwrap();
+        assert_eq!(node.mining_root(), Some(root2));
+        node.set_bond_key(&key_path).unwrap();
+        assert_eq!(node.mining_root(), Some(root));
+        assert_eq!(crate::bond_node::peek_key(&second).unwrap().next_leaf, 0);
+
+        // A pool: template from the node, work found elsewhere, block back.
+        let bonds = crate::bond_node::TemplateBonds {
+            ops: &[],
+            mining_root: Some(root),
+            legacy: bp::LEGACY_BONDS,
+        };
+        let ask = |total: u64| crate::rpc::types::BlockTemplateRequest {
+            coinbase: crate::core::types::decompose_value(total)
+                .into_iter()
+                .enumerate()
+                .map(|(i, value)| crate::rpc::types::CoinbaseOutputJson {
+                    address: hex::encode([0x77; 32]),
+                    value,
+                    salt: hex::encode(crate::core::types::hash(&(i as u64).to_le_bytes())),
+                })
+                .collect(),
+        };
+        let expected = match build_block_template_inner(&node.state, vec![], &ask(1), bonds) {
+            Err(BlockTemplateError::CoinbaseTotalMismatch { expected_total, .. }) => expected_total,
+            other => panic!("{other:?}"),
+        };
+        let resp = build_block_template_inner(&node.state, vec![], &ask(expected), bonds).unwrap();
+        assert_eq!(resp.mining_bond, Some(hex::encode(id)));
+        let mut batch: Batch = serde_json::from_value(resp.batch_template).unwrap();
+        let mut mining_hash = [0u8; 32];
+        hex::decode_to_slice(&resp.mining_midstate, &mut mining_hash).unwrap();
+        let h = node.state.height;
+        batch.extension = (0u64..)
+            .map(|n| crate::core::extension::create_extension_at(h, mining_hash, n))
+            .find(|e| e.final_hash < node.state.target)
+            .unwrap();
+        // A copy with forged work is refused before any leaf is spent.
+        let mut forged = batch.clone();
+        forged.extension.nonce ^= 1;
+        assert!(node.sign_solved_block(&mut forged).is_err());
+        assert_eq!(crate::bond_node::peek_key(&key_path).unwrap().next_leaf, 1);
+        node.sign_solved_block(&mut batch).unwrap();
+        node.handle_new_batch(batch, None).await.unwrap();
+        assert_eq!(node.state.height, h + 1, "the pool's block landed");
+        assert_eq!(node.state.bonds.count(&id), 2);
+    }
+
+    /// Bonded PoW: an operation queued with the node survives a restart, and
+    /// one the chain no longer accepts does not come back.
+    #[cfg(feature = "fast-mining")]
+    #[tokio::test]
+    async fn queued_bond_operations_survive_a_restart() {
+        use crate::core::bonded_pow as bp;
+        use crate::core::bonds::BondOpening;
+        let dir = tempdir().unwrap();
+        let mut owner = crate::core::mss::keygen(&[8; 32], 2).unwrap();
+        let opening = BondOpening {
+            identifier: [1; 32],
+            unlock_height: 10_000,
+            owner_pk: owner.master_pk,
+            value: 1 << 40,
+            salt: [9; 32],
+        };
+        let id = opening.coin_id();
+        {
+            let mut node = create_test_node(dir.path()).await;
+            while node.state.height < bp::REGISTER_HEIGHT {
+                node.try_mine().await.unwrap();
+            }
+            node.cancel_mining();
+            let v2 = crate::core::types::is_v2_at(node.state.height);
+            node.state.coins.insert(id, v2);
+            node.storage.save_state(&node.state).unwrap();
+            let op = crate::wallet::bonds::register(&opening, &mut owner, 0, None, 0, None).unwrap();
+            node.admit_bond_op(op, None).unwrap();
+            // Written off the event loop: wait for it.
+            for _ in 0..200 {
+                if !node.storage.load_bond_pool().unwrap().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(node.storage.load_bond_pool().unwrap().len(), 1, "on disk");
+        }
+        {
+            let mut node = create_test_node(dir.path()).await;
+            assert_eq!(node.bond_pool.len(), 1, "restored after the restart");
+            assert!(!node.bond_pool_dirty);
+            // The bond coin is spent while the node is down.
+            let v2 = crate::core::types::is_v2_at(node.state.height);
+            node.state.coins.remove(&id, v2);
+            node.storage.save_state(&node.state).unwrap();
+        }
+        let node = create_test_node(dir.path()).await;
+        assert!(node.bond_pool.is_empty(), "a registration whose coin is gone is not restored");
+        assert!(node.bond_pool_dirty, "and the pool is written again at the next save");
     }
 
     // ── Crash Recovery ──────────────────────────────────────────────────
@@ -9265,6 +9822,117 @@ mod complex_tests {
         assert!(node.state.coins.contains(&change_coin_id), "change coin must exist");
     }
 
+    // ── Template selection and mempool hygiene (audit C2, M9) ───────────
+
+    /// A coinbase coin of block `mined` (make_valid_batch pays its first reward
+    /// to a key derived from the parent midstate), its owner seed and value.
+    fn first_reward(seed_root: &[u8; 32], mined: u64) -> ([u8; 32], [u8; 32], [u8; 32], u64) {
+        let seed = crate::wallet::coinbase_seed(seed_root, mined, 0);
+        let salt = crate::wallet::coinbase_salt(seed_root, mined, 0);
+        let value = decompose_value(block_reward(mined))[0];
+        let coin_id = compute_coin_id(&compute_address(&wots::keygen(&seed)), value, &salt);
+        (coin_id, seed, salt, value)
+    }
+
+    /// A Consolidate with one input: admission took these, both apply paths
+    /// refuse them, so they sat at the top of the fee order unmined.
+    fn one_input_consolidate(i: u32) -> Transaction {
+        let owner = hash(&i.to_le_bytes());
+        Transaction::Consolidate {
+            inputs: vec![InputReveal { predicate: Predicate::p2pk(&owner), value: 1 << 30, salt: owner, commitment: None }],
+            witness: Witness::ScriptInputs(vec![]),
+            outputs: vec![OutputData::Standard { address: owner, value: 1, salt: owner }],
+            salt: owner,
+        }
+    }
+
+    #[tokio::test]
+    async fn unappliable_reveals_no_longer_starve_the_template() {
+        let dir = tempdir().unwrap();
+        let mut node = create_test_node(dir.path()).await;
+        let mined = node.state.height;
+        let seed_root = node.state.midstate;
+        let b = make_valid_batch(&node.state, 10, vec![]);
+        node.handle_new_batch(b, None).await.unwrap();
+        let (coin_id, seed, salt, value) = first_reward(&seed_root, mined);
+        assert!(node.state.coins.contains(&coin_id));
+
+        let outputs = vec![OutputData::Standard { address: hash(b"payee"), value: value / 2, salt: hash(b"payee salt") }];
+        let hashes: Vec<[u8; 32]> = outputs.iter().map(|o| o.hash_for_commitment()).collect();
+        let tx_salt = hash(b"honest reveal");
+        let commitment = compute_commitment(&[coin_id], &hashes, &tx_salt);
+        let spam_nonce = crate::core::transaction::mine_pow_at(&commitment, crate::core::transaction::MIN_COMMIT_POW_BITS, &node.state)
+            .expect("a nonce at test difficulty");
+        let b = make_valid_batch(&node.state, 10, vec![Transaction::Commit { commitment, spam_nonce }]);
+        node.handle_new_batch(b, None).await.unwrap();
+        let owner_pk = wots::keygen(&seed);
+        let honest = Transaction::Reveal {
+            inputs: vec![InputReveal { predicate: Predicate::p2pk(&owner_pk), value, salt, commitment: None }],
+            witnesses: vec![Witness::sig(wots::sig_to_bytes(&wots::sign(&seed, &commitment)))],
+            outputs,
+            salt: tx_salt,
+        };
+        validate_transaction(&node.state, &honest).expect("the honest reveal is valid");
+
+        // Admission now refuses the one-input Consolidate outright.
+        let err = validate_transaction(&node.state, &one_input_consolidate(0)).unwrap_err().to_string();
+        assert!(err.contains("at least two coins"), "{err}");
+
+        // A template handed more than MAX_BATCH_REVEALS of them ahead of the
+        // honest reveal (as the fee order put them) still includes it.
+        let mut txs: Vec<Transaction> = (0..crate::core::MAX_BATCH_REVEALS as u32 + 100).map(one_input_consolidate).collect();
+        txs.push(honest.clone());
+        let prefix = build_template_prefix(&node.state, txs, vec![], crate::bond_node::TemplateBonds::none());
+        assert!(prefix.transactions.contains(&honest), "the honest reveal is in the block");
+
+        // And the mempool sheds what no block can take, keeping the honest one.
+        node.mempool.add(honest.clone(), &node.state, &std::collections::HashMap::new()).expect("admitted");
+        for i in 0..5 {
+            node.mempool.force_add_reveal(one_input_consolidate(i));
+        }
+        node.mempool.prune_invalid(&node.state);
+        let left = node.mempool.transactions_cloned();
+        assert_eq!(left, vec![honest], "only the honest reveal is left");
+    }
+
+    /// A heavier chain can be shorter. After reorganising onto one, the old
+    /// chain's blocks above the new tip are gone from disk, and the disk and
+    /// the state agree (the health check used to fail and roll back).
+    #[tokio::test]
+    async fn reorg_to_a_shorter_chain_deletes_the_abandoned_tip() {
+        let dir = tempdir().unwrap();
+        let mut node = create_test_node(dir.path()).await;
+        let b1 = make_valid_batch(&node.state, 10, vec![]);
+        node.handle_new_batch(b1.clone(), None).await.unwrap();
+        for _ in 0..2 {
+            let b = make_valid_batch(&node.state, 10, vec![]);
+            node.handle_new_batch(b, None).await.unwrap();
+        }
+        assert_eq!(node.state.height, 4);
+        assert_eq!(node.storage.highest_batch().unwrap(), 3);
+
+        // One block on top of b1: a chain that ends at height 3.
+        let mut state_at_2 = State::genesis().0;
+        let genesis_batch = node.storage.load_batch(0).unwrap().unwrap();
+        apply_batch(&mut state_at_2, &genesis_batch, &[], &mut std::collections::HashMap::new()).unwrap();
+        state_at_2.target = adjust_difficulty(&state_at_2);
+        let ts = vec![state_at_2.timestamp];
+        apply_batch(&mut state_at_2, &b1, &ts, &mut std::collections::HashMap::new()).unwrap();
+        state_at_2.target = adjust_difficulty(&state_at_2);
+        let b2_prime = make_valid_batch(&state_at_2, 20, vec![]);
+        let mut state_b = state_at_2.clone();
+        let ts = vec![state_at_2.timestamp];
+        apply_batch(&mut state_b, &b2_prime, &ts, &mut std::collections::HashMap::new()).unwrap();
+        state_b.target = adjust_difficulty(&state_b);
+        let tip_hash = state_b.header_hash;
+
+        node.perform_reorg(state_b, vec![(2, tip_hash, b2_prime)], false).await.unwrap();
+        assert_eq!(node.state.height, 3);
+        assert!(node.storage.load_batch(3).unwrap().is_none(), "the abandoned block above the new tip is gone");
+        assert_eq!(node.storage.highest_batch().unwrap(), 2);
+        assert!(node.perform_health_check().await.unwrap(), "disk and state agree");
+    }
+
     // ── Coinbase maturity ───────────────────────────────────────────────
 
     /// Coinbase maturity through the node, across its activation
@@ -9310,7 +9978,7 @@ mod complex_tests {
             crate::core::transaction::MIN_COMMIT_POW_BITS,
             node.state.height,
             node.state.header_hash,
-        );
+        ).expect("a nonce at test difficulty");
         let b = make_valid_batch(&node.state, 10, vec![Transaction::Commit { commitment, spam_nonce }]);
         node.handle_new_batch(b, None).await.unwrap();
         assert!(node.state.commitments.contains(&commitment));
@@ -10233,7 +10901,7 @@ fn build_divergent_chain(
             }).collect(),
         };
 
-        let resp = build_block_template_inner(&state, vec![], &req).unwrap();
+        let resp = build_block_template_inner(&state, vec![], &req, crate::bond_node::TemplateBonds::none()).unwrap();
         let batch: Batch = serde_json::from_value(resp.batch_template.clone()).unwrap();
 
         // Replay the coinbase folding to recover post_tx_midstate the same way

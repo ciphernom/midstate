@@ -129,11 +129,11 @@ for (const w of [maker, taker, stranger]) await must(await call(usdc, iUsdc, "mi
 
 // ── One reader for both contracts ───────────────────────────────────────────
 
-for (const ev of ["Locked", "Claimed", "Refunded", "BidCreated", "BidReserved", "BidClaimed", "BidCancelled"]) {
+for (const ev of ["Locked", "Claimed", "Refunded", "BidCreated", "BidReserved", "BidClaimed", "BidCancelled", "BondForfeited"]) {
   assert.equal(iSwap.getEvent(ev).topicHash, iV1.getEvent(ev).topicHash, `${ev} is not MidstateAtomicSwap's`);
   passed++;
 }
-for (const fn of ["swaps", "bids", "claim", "refund", "claimBid", "cancelBid", "blake3_256"]) {
+for (const fn of ["swaps", "bids", "claim", "refund", "claimBid", "cancelBid", "blake3_256", "forfeitedBonds", "MIN_BOND_DIVISOR"]) {
   assert.equal(iSwap.getFunction(fn).selector, iV1.getFunction(fn).selector, `${fn} differs`);
   assert.deepEqual(iSwap.getFunction(fn).outputs.map((o) => o.type), iV1.getFunction(fn).outputs.map((o) => o.type), `${fn}'s outputs differ`);
   passed++;
@@ -275,12 +275,17 @@ async function newBid(s, amount, bond, ttl = 86400, mds = 5_000_000) {
     [[H(s), amount, 1, ethers.ZeroHash, 3600, bond], "bad mds addr"],
     [[H(s), amount, 1, mdsAddr, 3599, bond], "bad ttl"],
     [[H(s), amount, 1, mdsAddr, 90 * 86400 + 1, bond], "bad ttl"],
+    [[H(s), amount, 1, mdsAddr, 3600, amount / 100n - 1n], "bond below 1% of escrow"],
+    [[H(s), amount, 1, mdsAddr, 3600, 0n], "bond below 1% of escrow"],
   ]) await refuses(await call(swap, iSwap, "createBid", args, maker.address), why, `createBid ${why}`);
   const m0 = await balance(usdc, maker.address);
   const id = await newBid(s, amount, bond);
   assert.equal(m0 - (await balance(usdc, maker.address)), amount);
   await must(await call(usdc, iUsdc, "approve", [swap, amount], maker.address), "approve");
-  await refuses(await call(swap, iSwap, "createBid", [H(s), amount, 1, mdsAddr, 3600, 0], maker.address), "hashlock reused", "a bid on a used secret");
+  await refuses(await call(swap, iSwap, "createBid", [H(s), amount, 1, mdsAddr, 3600, bond], maker.address), "hashlock reused", "a bid on a used secret");
+  // Spent per maker: copying a pending bid's hashlock uses up nobody's.
+  await must(await call(usdc, iUsdc, "approve", [swap, usd(1)], stranger.address), "approve");
+  await must(await call(swap, iSwap, "createBid", [H(s), usd(1), 1, mdsAddr, 3600, usd(1) / 100n], stranger.address), "another maker's bid on the same hashlock");
 
   await refuses(await call(swap, iSwap, "claimBid", [id, s], taker.address), "not reserved", "claim before a reservation");
   await refuses(await call(swap, iSwap, "reserveBid", [id, 4 * 3600], taker.address), "token transfer failed", "a reservation without its bond");
@@ -309,7 +314,8 @@ async function newBid(s, amount, bond, ttl = 86400, mds = 5_000_000) {
 }
 
 {
-  // A reservation that lapses: the maker takes the escrow and the bond.
+  // A reservation that lapses: the maker takes the escrow back; the bond is
+  // forfeit to neither side, so a maker gains nothing by never claiming.
   const s = secret();
   const amount = usd(300);
   const bond = usd(10);
@@ -320,23 +326,27 @@ async function newBid(s, amount, bond, ttl = 86400, mds = 5_000_000) {
   await refuses(await call(swap, iSwap, "claimBid", [id, s], taker.address), "fill lapsed", "a claim past the deadline");
   await refuses(await call(swap, iSwap, "cancelBid", [id], stranger.address), "not maker", "cancel by a stranger");
   const m0 = await balance(usdc, maker.address);
+  const f0 = (await view(swap, iSwap, "forfeitedBonds"))[0];
   const r = await must(await call(swap, iSwap, "cancelBid", [id], maker.address), "cancelBid after the lapse");
   assert.ok(events(r, iSwap).some((e) => e.name === "BidCancelled"));
-  assert.equal((await balance(usdc, maker.address)) - m0, amount + bond, "the bond is forfeit to the maker");
+  const fe = events(r, iSwap).find((e) => e.name === "BondForfeited");
+  assert.deepEqual([fe.args.bidId, fe.args.filler, fe.args.amount], [id, taker.address, bond]);
+  assert.equal((await balance(usdc, maker.address)) - m0, amount, "the maker gets the escrow, not the bond");
+  assert.equal((await view(swap, iSwap, "forfeitedBonds"))[0] - f0, bond, "the bond stays in the contract");
   await refuses(await call(swap, iSwap, "reserveBid", [id, 2 * 3600], stranger.address), "settled", "a reservation after the cancel");
 }
 
 {
   // Unreserved: cancelled at once. Expired: never reserved.
-  const id = await newBid(secret(), usd(40), 0n, 3600);
+  const id = await newBid(secret(), usd(40), usd(40) / 100n, 3600);
   const m0 = await balance(usdc, maker.address);
   await must(await call(swap, iSwap, "cancelBid", [id], maker.address), "cancel an open bid");
   assert.equal((await balance(usdc, maker.address)) - m0, usd(40));
-  const old = await newBid(secret(), usd(40), 0n, 3600);
+  const old = await newBid(secret(), usd(40), usd(40) / 100n, 3600);
   now += 3600;
   await refuses(await call(swap, iSwap, "reserveBid", [old, 2 * 3600], taker.address), "expired", "a reservation of an expired bid");
-  // No bond: nothing to approve.
-  const free = await newBid(secret(), usd(40), 0n, 3600);
+  // Under 100 units 1% rounds to nothing: no bond, nothing to approve.
+  const free = await newBid(secret(), 99n, 0n, 3600);
   await must(await call(swap, iSwap, "reserveBid", [free, 2 * 3600], stranger.address), "reserve a bid that asks no bond");
 }
 
@@ -351,6 +361,32 @@ async function newBid(s, amount, bond, ttl = 86400, mds = 5_000_000) {
   const q = await permit(usdc, taker, swap, bond);
   await must(await call(swap, iSwap, "reserveBidWithPermit", [id, 2 * 3600, q.deadline, q.v, q.r, q.s], taker.address), "reserveBidWithPermit");
   await must(await call(swap, iSwap, "claimBid", [id, s], taker.address), "claimBid");
+}
+
+// ── MidstateAtomicSwap's bids, in ETH: the same bond and hashlock rules ─────
+
+{
+  const ethOf = async (who) => (await evm.stateManager.getAccount(addr(who)))?.balance ?? 0n;
+  for (const w of [maker, taker, stranger]) {
+    await evm.stateManager.modifyAccountFields(addr(w.address), { balance: 10n ** 21n });
+  }
+  const s = secret();
+  const amount = 10n ** 18n;
+  const bond = amount / 100n;
+  await refuses(await call(v1, iV1, "createBid", [H(s), 5_000_000, mdsAddr, 86400, bond - 1n], maker.address, amount), "bond below 1% of escrow", "an ETH bid with too small a bond");
+  const r = await must(await call(v1, iV1, "createBid", [H(s), 5_000_000, mdsAddr, 86400, bond], maker.address, amount), "an ETH bid");
+  const id = events(r, iV1).find((e) => e.name === "BidCreated").args.bidId;
+  await refuses(await call(v1, iV1, "createBid", [H(s), 1, mdsAddr, 86400, bond], maker.address, amount), "hashlock reused", "an ETH bid on the maker's used secret");
+  await must(await call(v1, iV1, "createBid", [H(s), 1, mdsAddr, 86400, 0n], stranger.address, 99n), "another maker's ETH bid on that hashlock");
+  await must(await call(v1, iV1, "reserveBid", [id, 2 * 3600], taker.address, bond), "reserve the ETH bid");
+  now += 2 * 3600 + 1;
+  const m0 = await ethOf(maker.address);
+  const c = await must(await call(v1, iV1, "cancelBid", [id], maker.address), "cancel the ETH bid after the lapse");
+  const fe = events(c, iV1).find((e) => e.name === "BondForfeited");
+  assert.deepEqual([fe.args.bidId, fe.args.filler, fe.args.amount], [id, taker.address, bond]);
+  assert.equal((await ethOf(maker.address)) - m0, amount, "the maker gets the escrow, not the bond");
+  assert.equal((await view(v1, iV1, "forfeitedBonds"))[0], bond, "the bond stays in the contract");
+  assert.equal((await ethOf(v1)) >= bond + 99n, true, "the contract still holds it");
 }
 
 // ── Tokens that misbehave ───────────────────────────────────────────────────
@@ -389,11 +425,14 @@ async function newBid(s, amount, bond, ttl = 86400, mds = 5_000_000) {
   await must(await call(usdc, iUsdc, "setBlacklisted", [maker.address, false], DEPLOYER), "unblacklist");
 }
 
-// The contract holds exactly what is still locked or escrowed.
+// The contract holds exactly what is still locked or escrowed, and the
+// bonds forfeited for good.
 const left = await balance(usdc, swap);
 // The two permit locks, unclaimed; the expired bid, not cancelled; the free
-// bid, reserved and not claimed.
-const expect = usd(77.7) * 2n + usd(40) * 2n;
+// bid, reserved and not claimed; the other maker's bid on a shared hashlock.
+const forfeited = (await view(swap, iSwap, "forfeitedBonds"))[0];
+assert.equal(forfeited, usd(10), "the one lapsed reservation's bond");
+const expect = usd(77.7) * 2n + usd(40) + 99n + usd(1) + forfeited;
 assert.equal(left, expect, `the contract holds ${left}, not ${expect}`);
 passed++;
 

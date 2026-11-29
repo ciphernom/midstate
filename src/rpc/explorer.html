@@ -162,6 +162,7 @@ main { padding-top: 18px; padding-bottom: 40px; min-height: 60vh; }
 .idc-none { display: inline-block; vertical-align: middle; margin-right: 6px; background: var(--raised); border: 1px solid var(--line); }
 .who { display: inline-flex; align-items: center; min-width: 0; max-width: 100%; }
 .who a { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bondref .ic { margin-right: 5px; flex: 0 0 auto; color: var(--muted); }
 .arrow { color: var(--faint); margin: 0 6px; }
 .help { display: inline-grid; place-items: center; width: 15px; height: 15px; border: 1px solid var(--line); color: var(--faint); font-size: 10px; cursor: help; position: relative; flex: 0 0 auto; }
 .help:hover, .help:focus { color: var(--ink); border-color: var(--ink); outline: none; }
@@ -400,6 +401,7 @@ button.tok.more:hover { color: var(--ink); border-color: var(--muted); }
       <a href="?q=transactions" data-page="txs">Transactions</a>
       <a href="?q=mempool" data-page="mempool">Pending</a>
       <a href="?q=supply" data-page="supply">Supply</a>
+      <a href="?q=bonds" data-page="bonds">Bonds</a>
       <a href="?q=burns" data-page="burns">Burns</a>
       <a href="?q=learn" data-page="learn">New to Midstate?</a>
     </nav>
@@ -1075,6 +1077,7 @@ const ICONS = {
     x: '<path d="M6 6l12 12M18 6L6 18"/>',
     more: '<path d="M6 9l6 6 6-6"/>',
     coins: '<circle cx="9" cy="9" r="6"/><path d="M14.5 6.5a6 6 0 1 1-8 8"/>',
+    bond: '<path d="M12 2.5l8 3v6c0 4.6-3.3 8.4-8 10-4.7-1.6-8-5.4-8-10v-6z"/><path d="M8.5 12l2.5 2.5 4.5-5"/>',
 };
 function ic(name, cls) {
     return `<svg class="ic${cls ? ' ' + cls : ''}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name] || ''}</svg>`;
@@ -1209,6 +1212,9 @@ function isUniformMix(ins, outs) {
 }
 
 function normBlockTx(tx, height, index) {
+    // A bond transaction also carries its midstate fold item under a
+    // `Commit` key (types.rs), so it is told apart first.
+    if (tx.Bond) return normBondTx(tx.Bond, tx.Commit, height, index);
     if (tx.Commit) return { kind: 'commit', commitment: toHex(tx.Commit.commitment), nonce: tx.Commit.spam_nonce, height, index };
     const d = tx.Reveal || tx.Consolidate;
     const ins = (d.inputs || []).map(normInput);
@@ -1219,6 +1225,39 @@ function normBlockTx(tx, height, index) {
         fee: Math.max(0, totalIn - totalOut),
         commitment: hexOf(commitmentOf(ins.map(i => i.idBytes), outs.map(o => o.hash), bytesOf(d.salt))),
         salt: toHex(d.salt), mix: !tx.Consolidate && isUniformMix(ins, outs), height, index,
+    };
+}
+
+// Bonded proof of work (docs/MIPs/MIP-bonded-pow.md). From the registration
+// height every block ends with a seal: the bond that authorized it, if any,
+// and the root of the bond state after it, signed by the bond's mining key.
+// Registrations and delegations ride in blocks as bond transactions too.
+// None of them moves coins. /batch strips their signatures to a byte count.
+const sigBytes = s => typeof s === 'string' ? (parseInt(s, 10) || 0) : bytesOf(s).length;
+const optHex = v => v ? toHex(v) : null;
+function normBondTx(b, alias, height, index) {
+    const t = { kind: 'bond', ins: [], outs: [], totalIn: 0, totalOut: 0, fee: 0, commitment: alias ? toHex(alias.commitment) : '', height, index };
+    if (b.Seal) {
+        const m = b.Seal.mine;
+        return Object.assign(t, { op: 'seal', bondId: m ? toHex(m.bond_id) : null, seq: m ? m.delegate_seq : null, root: toHex(b.Seal.root), sig: sigBytes(b.Seal.sig) });
+    }
+    if (b.Register) {
+        const r = b.Register, o = r.opening || {};
+        return Object.assign(t, {
+            op: 'register', bondId: null, value: o.value, unlock: o.unlock_height, owner: toHex(o.owner_pk),
+            miningRoot: optHex(r.mining_root), until: r.delegate_until, payout: optHex(r.payout), sig: sigBytes(r.owner_sig),
+        });
+    }
+    const d = b.Delegate || {};
+    return Object.assign(t, { op: 'delegate', bondId: optHex(d.bond_id), seq: d.seq, miningRoot: optHex(d.mining_root), until: d.delegate_until, sig: sigBytes(d.owner_sig) });
+}
+/** A bond operation as /bond_block and /bond_queue describe it, in the shape
+ *  normBondTx gives (they also know a registration's bond id). */
+function bondOpOf(o) {
+    return {
+        kind: 'bond', op: o.kind, index: o.index, bondId: o.bond_id || null, seq: o.kind === 'seal' ? o.delegate_seq : o.seq,
+        value: o.value, unlock: o.unlock_height, owner: o.owner || null, miningRoot: o.mining_root || null, until: o.delegate_until,
+        payout: o.payout || null, legacy: !!o.legacy, root: o.root, sig: o.signature_bytes || 0,
     };
 }
 
@@ -1244,11 +1283,14 @@ function normCoinbase(b, h, fees) {
 function normBlock(b, h) {
     if (b.__n) return b.__n;
     const all = (b.transactions || []).map((tx, i) => normBlockTx(tx, h, i));
-    const transfers = all.filter(t => t.kind !== 'commit');
+    const transfers = all.filter(t => t.kind !== 'commit' && t.kind !== 'bond');
     const commits = all.filter(t => t.kind === 'commit');
+    const bonds = all.filter(t => t.kind === 'bond');
     const fees = sum(transfers.map(t => t.fee));
     const n = {
         all, transfers, commits, fees, cb: normCoinbase(b, h, fees),
+        seal: bonds.find(t => t.op === 'seal') || null,
+        bondOps: bonds.filter(t => t.op !== 'seal'),
         sealedHere: new Set(commits.map(c => c.commitment)),
         byCommitment: new Map(transfers.map(t => [t.commitment, t])),
     };
@@ -1257,6 +1299,7 @@ function normBlock(b, h) {
 }
 
 function normMempoolTx(t) {
+    if (t.tx_type === 'bond') return { kind: 'bond', commitment: safeHex(t.commitment), age: t.age_secs, pending: true, ins: [], outs: [] };
     if (t.tx_type === 'commit' || (t.commitment && !t.input_coins && !t.inputs)) {
         return { kind: 'commit', commitment: safeHex(t.commitment), pow: t.pow_zeros, age: t.age_secs, pending: true };
     }
@@ -1612,6 +1655,8 @@ const href = {
     block: h => `?q=${h}`,
     tx: (h, i) => `?tx=${h}.${i}`,
     q: q => `?q=${encodeURIComponent(q)}`,
+    bond: id => `?q=${encodeURIComponent('bond ' + id)}`,
+    coin: id => `?q=${encodeURIComponent('coin ' + id)}`,
 };
 function help(text) { return `<span class="help" tabindex="0" data-tip="${escHtml(text)}">?</span>`; }
 function copyBtn(text) { return `<button class="copy" onclick="copyToClipboard('${escHtml(text)}', this)" title="Copy" aria-label="Copy">${ic('copy')}</button>`; }
@@ -1702,7 +1747,7 @@ function coinGroups(items, side, senders) {
         const cs = groups.get(r.addr);
         const total = sum(cs.map(c => c.value));
         const change = side === 'out' && senders && senders.includes(r.addr);
-        const tag = change ? badge('', 'Change') : '';
+        const tag = change ? badge('', 'Change') : side === 'out' && cs.every(c => c.royalty) ? badge('rew', 'Royalty') : '';
         const coins = cs.map(c => `<div class="coin"${c.coinId ? ` data-coin="${c.coinId}"` : ''}><a class="hash" href="${href.q(c.coinId || '')}" title="${c.coinId || ''}">${short(c.coinId || '', 6)}</a><span class="st">${side === 'out' ? coinBadge(c.coinId) : ''}</span><span>${fmtAmt(c.value)}</span></div>`).join('');
         if (cs.length === 1) {
             return `<div class="grp"><div class="grp-row"${cs[0].coinId ? ` data-coin="${cs[0].coinId}"` : ''}>${who(r.addr, 6)}${tag}<span class="st">${side === 'out' ? coinBadge(cs[0].coinId) : ''}</span><span class="amt">${fmtAmt(total)}</span><a class="copy" href="${href.q(cs[0].coinId || '')}" title="The coin">${ic('coins')}</a></div></div>`;
@@ -1855,7 +1900,8 @@ function skRowHtml(r, side, i, ctx) {
         const owner = r.addr
             ? `<span class="sk-who">${identicon(r.addr, 16)}<a class="hash" href="${href.q(full)}" title="${full}"><span class="l">${short(full, 6)}</span><span class="s">${short(full, 4)}</span></a></span>`
             : `<span class="sk-who dim">unknown</span>`;
-        const tag = side === 'out' && ctx.senders.includes(r.addr) ? `<span class="sk-tag" title="Coming back to a sender">change</span>`
+        const tag = side === 'out' && r.coins.every(c => c.royalty) ? `<span class="sk-tag" title="${escHtml(ROYALTY_TIP)}">royalty</span>`
+            : side === 'out' && ctx.senders.includes(r.addr) ? `<span class="sk-tag" title="Coming back to a sender">change</span>`
             : side === 'in' && r.coins.some(c => c.bytecode && !c.std) ? `<span class="sk-tag" title="Locked by a script, not a plain key">script</span>` : '';
         head = owner + tag + amt(r.value);
         coins = coinsHtml(r.coins, side, ctx);
@@ -2092,6 +2138,12 @@ async function query(q, before, seq) {
     if (/^(mempool|pending)$/.test(lc)) { setNav('mempool'); return showMempool(seq); }
     if (/^(supply|rich ?list|holders|richlist)$/.test(lc)) { setNav('supply'); return showSupply(seq); }
     if (/^(burns?|burned|backing)$/.test(lc)) { setNav('burns'); return showBurns(seq); }
+    if (/^(bonds?|bonded|bonding|mining bonds?)$/.test(lc)) { setNav('bonds'); return showBonds(seq); }
+    const named = lc.match(/^(bond|coin)\s+([0-9a-f]{64})$/);
+    if (named) {
+        setNav(named[1] === 'bond' ? 'bonds' : '');
+        return named[1] === 'bond' ? showBond(named[2], seq) : showCoinById(named[2], seq);
+    }
     if (/^(learn|help|about)$/.test(lc)) { setNav('learn'); return showLearn(); }
     if (lc === 'api') { setNav(''); return showApi(); }
     setNav('');
@@ -2134,6 +2186,16 @@ async function resolveHash(q, seq) {
             if (n.blake3.burns.length || n.sha256.burns.length) return showNotary(n);
         }
     } catch (_) {}
+    // A registered mining bond, or one with an operation waiting: the node
+    // answers from its state at once.
+    try {
+        const r = await fetch('/bond/' + q);
+        if (r.ok) {
+            const d = await r.json();
+            if (stale(seq)) return;
+            return showBond(q, seq, d);
+        }
+    } catch (_) {}
     const mp = findInMempool(q);
     view().innerHTML = loading('Searching recent blocks…') + powBar();
     let results;
@@ -2145,6 +2207,8 @@ async function resolveHash(q, seq) {
     }
     if (stale(seq)) return;
     const has = (...types) => results.some(r => types.includes(r.result_type));
+    // A bond no longer registered (unlocked, or never taken) still has a history.
+    if (has('bond')) return showBond(q, seq, null, results);
     if (has('output_coin_id', 'coinbase_coin_id', 'input_coin_id')) return showCoin(q, results, seq);
     if (has('output_address', 'coinbase_address', 'input_address')) return showAddress(q, null, seq, results);
     const seal = results.find(r => r.result_type === 'commitment');
@@ -2245,7 +2309,7 @@ function paintHome() {
         const payees = [...new Set(n.cb.outs.map(o => o.addr))];
         return `<div class="li"><span class="ico">${ic('cube')}</span>
             <div><div class="t1"><a href="${href.block(h)}" class="mono">${fmtInt(h)}</a> <span class="dim">· ${ago(b.timestamp)}</span></div>
-            <div class="t2">Mined by ${many(payees, 5)} · ${fmtInt(n.transfers.length)} txn${n.transfers.length === 1 ? '' : 's'}</div></div>
+            <div class="t2">Mined by ${many(payees, 5)}${n.seal && n.seal.bondId ? ` <span class="dim" title="Authorized by a bond">${ic('bond')}</span>` : ''} · ${fmtInt(n.transfers.length)} txn${n.transfers.length === 1 ? '' : 's'}</div></div>
             <div class="end">${fmtAmt(n.cb.totalOut)}</div></div>`;
     }).join('');
     if (tl && homeBlocks.length) tl.innerHTML = homeTxs.length ? homeTxs.map(t => {
@@ -2270,8 +2334,8 @@ async function showBlocks(top, seq) {
     const rows = got.filter(Boolean).map(({ h, b, n }) => [
         `<a class="mono" href="${href.block(h)}">${fmtInt(h)}</a>`,
         ago(b.timestamp),
-        `${fmtInt(n.transfers.length)}${n.commits.length ? ` <span class="dim">· ${fmtInt(n.commits.length)} sealed</span>` : ''}`,
-        many([...new Set(n.cb.outs.map(o => o.addr))], 5),
+        `${fmtInt(n.transfers.length)}${n.commits.length ? ` <span class="dim">· ${fmtInt(n.commits.length)} sealed</span>` : ''}${n.bondOps.length ? ` <span class="dim">· ${fmtInt(n.bondOps.length)} bond</span>` : ''}`,
+        `${many([...new Set(n.cb.outs.map(o => o.addr))], 5)}${n.seal && n.seal.bondId ? ` <a class="dim" href="${href.bond(n.seal.bondId)}" title="Authorized by bond ${n.seal.bondId}">${ic('bond')}</a>` : ''}`,
         fmtAmt(n.fees),
         fmtAmt(n.cb.totalOut),
     ]);
@@ -2289,16 +2353,21 @@ async function showBlock(h, seq) {
     try { b = await getBatch(h); } catch (e) { return message(`No block ${fmtInt(h)}`, `<p>${escHtml(e.message)}</p>`); }
     if (stale(seq)) return;
     const n = normBlock(b, h);
+    const bb = n.seal || n.bondOps.length ? await getBondBlock(h) : null;
+    if (stale(seq)) return;
+    markRoyalty(n, bb);
     const hash = toHex(b.extension.final_hash);
-    const payees = [...new Set(n.cb.outs.map(o => o.addr))];
+    // A royalty's payee did not mine the block.
+    const payees = [...new Set(n.cb.outs.filter(o => !o.royalty).map(o => o.addr))];
     const nav = `${h > 0 ? `<a class="btn" href="${href.block(h - 1)}" title="Previous block">${ic('left')}</a>` : ''}${h < tipHeight ? `<a class="btn" href="${href.block(h + 1)}" title="Next block">${ic('right')}</a>` : ''}`;
     const overview = kv([
         ['Block height', `<span class="big mono">${fmtInt(h)}</span> ${nav}`],
         ['Status', confirmations(h), 'How deep the block is under newer ones. Past the node\'s settle depth it is final.'],
         ['Timestamp', `${fmtAgo(b.timestamp)} <span class="dim">(${utc(b.timestamp)})</span>`],
-        ['Transactions', `<b>${fmtInt(n.transfers.length)}</b> transaction${n.transfers.length === 1 ? '' : 's'} run here${n.commits.length ? `, and <b>${fmtInt(n.commits.length)}</b> sealed for later` : ''}`, 'A Midstate transaction is sealed in one block (only its hash), then revealed and run in a later one.'],
+        ['Transactions', `<b>${fmtInt(n.transfers.length)}</b> transaction${n.transfers.length === 1 ? '' : 's'} run here${n.commits.length ? `, and <b>${fmtInt(n.commits.length)}</b> sealed for later` : ''}${n.bondOps.length ? `; <b>${fmtInt(n.bondOps.length)}</b> bond operation${n.bondOps.length === 1 ? '' : 's'}` : ''}`, 'A Midstate transaction is sealed in one block (only its hash), then revealed and run in a later one.'],
         ['Mined by', payees.length ? payees.map(a => who(a, 10)).join('<br>') : '<span class="faint">—</span>'],
-        ['Block reward', `${fmtAmt(n.cb.totalOut)} <span class="dim">= ${fmtAmtText(n.cb.totalOut - n.fees)} new + ${fmtAmtText(n.fees)} fees</span>`],
+        n.seal ? ['Authorized by', sealWho(n.seal), BOND_TIP] : null,
+        ['Block reward', `${fmtAmt(n.cb.totalOut)} <span class="dim">= ${fmtAmtText(n.cb.totalOut - n.fees)} new + ${fmtAmtText(n.fees)} fees</span>${bb && bb.never_issued > 0 ? ` <span class="dim">· ${fmtAmtText(bb.never_issued)} of the schedule never issued</span>` : ''}`],
         n.cb.inscription ? ['Inscription', `<span class="mono">${escHtml(n.cb.inscription)}</span>`] : null,
     ]);
     const more = kv([
@@ -2323,6 +2392,7 @@ async function showBlock(h, seq) {
             [{ t: 'Transaction' }, { t: 'Type' }, { t: 'From' }, { t: 'To' }, { t: 'Value', r: 1 }, { t: 'Fee', r: 1 }], txRows, 'No transactions ran in this block.'),
             txList(n.transfers, { empty: 'No transactions ran in this block.' }))}</div>`)}
         ${seals.length ? card(`Sealed <span class="dim">(${fmtInt(seals.length)})</span>`, `<div class="card-b">${table([{ t: 'Transaction id' }, { t: 'Reveal' }], seals)}</div>`) : ''}
+        ${n.seal || n.bondOps.length ? bondBlockCards(n, bb, h) : ''}
         ${card('Block reward', `<div class="card-b pad">${flowHtml(n.cb)}</div>`, `<a class="more" href="${href.tx(h, 'cb')}">As a transaction</a>`)}`;
     afterFlows(view(), seq);
 }
@@ -2376,6 +2446,11 @@ async function showTx(h, idx, seq) {
     const t = idx === 'cb' ? n.cb : n.all[idx];
     if (!t) return message('No such transaction', `<p>Block ${fmtInt(h)} has no transaction ${escHtml(String(idx))}.</p>`);
     if (t.kind === 'commit') return showSeal(t, h, b, seq);
+    if (t.kind === 'bond') return showBondTx(t, h, b, seq);
+    if (t.kind === 'coinbase' && n.seal) {
+        markRoyalty(n, await getBondBlock(h));
+        if (stale(seq)) return;
+    }
     const s = summary(t);
     const id = t.commitment;
     const overview = kv([
@@ -2655,7 +2730,7 @@ async function showName(name, seq) {
 // ── Coins ───────────────────────────────────────────────────────────────
 
 async function showCoin(id, results, seq) {
-    await checkCoins([id]);
+    const [, bond] = await Promise.all([checkCoins([id]), fetchJson('/bond/' + id)]);
     if (stale(seq)) return;
     const st = coinStatus.get(id);
     const made = results.find(r => r.result_type === 'output_coin_id' || r.result_type === 'coinbase_coin_id');
@@ -2682,6 +2757,7 @@ async function showCoin(id, results, seq) {
         ['Status', st === 'alive' ? badge('ok', 'Unspent') : st === 'spent' ? badge('', 'Spent') : '<span class="dim">unknown</span>'],
         value != null ? ['Value', fmtAmt(value)] : null,
         owner ? ['Owner', who(owner, 10)] : null,
+        bond ? ['Mining bond', `${bondLink(id, 10)} <span class="dim">${bond.record ? 'registered' : 'registration waiting'}</span>`, 'This coin is locked as a mining bond, and registered for bonded proof of work.'] : null,
         ['Created in', at(made)],
         ['Spent in', st === 'alive' ? '<span class="dim">not spent</span>' : at(spent)],
     ])}</div>`)}`;
@@ -2709,14 +2785,15 @@ function showPendingTx(t) {
 }
 
 async function showMempool(seq) {
-    await poll();
+    await Promise.all([poll(), loadBondQueue()]);
     if (stale(seq)) return;
     paintMempool();
 }
 
 function paintMempool() {
     const txs = ((lastMempoolData && lastMempoolData.transactions) || []).map(normMempoolTx);
-    const reveals = txs.filter(t => t.kind !== 'commit'), seals = txs.filter(t => t.kind === 'commit');
+    const reveals = txs.filter(t => t.kind !== 'commit' && t.kind !== 'bond'), seals = txs.filter(t => t.kind === 'commit');
+    const bRows = ((lastBondQueue && lastBondQueue.operations) || []).map(bondOpOf).map(o => [OP_NAMES[o.op] || escHtml(o.op), bondLink(o.bondId), bondOpDetail(o)]);
     const rRows = reveals.map(t => {
         const s = summary(t);
         return [`<a class="hash" href="${href.q(t.commitment)}" title="${t.commitment}">${short(t.commitment, 6)}</a> ${ioGlyph(t)}`, many(s.from, 5), many(s.to, 5), fmtAmt(s.value), t.fee != null ? fmtAmt(t.fee) : '—', t.age != null ? fmtAge(t.age) : '—'];
@@ -2724,7 +2801,8 @@ function paintMempool() {
     const sRows = seals.map(t => [`<span class="hash" title="${t.commitment}">${short(t.commitment, 8)}</span>`, t.pow != null ? `${t.pow} bits` : '—', t.age != null ? fmtAge(t.age) : '—']);
     view().innerHTML = `<div class="page-h"><h1>Pending</h1><span class="sub">waiting for the next block · refreshes on its own</span></div>
         ${card(`Transactions <span class="dim">(${fmtInt(reveals.length)})</span>`, `<div class="card-b">${table([{ t: 'Transaction' }, { t: 'From' }, { t: 'To' }, { t: 'Value', r: 1 }, { t: 'Fee', r: 1 }, { t: 'Waiting', r: 1 }], rRows, 'No reveals waiting.')}</div>`)}
-        ${card(`Seals <span class="dim">(${fmtInt(seals.length)})</span>`, `<div class="card-b">${table([{ t: 'Transaction id' }, { t: 'Proof of work', r: 1 }, { t: 'Waiting', r: 1 }], sRows, 'No seals waiting.')}</div>`, help('Phase one of a transaction: just its hash, with a small proof of work instead of a fee. What it spends stays hidden until it is revealed.'))}`;
+        ${card(`Seals <span class="dim">(${fmtInt(seals.length)})</span>`, `<div class="card-b">${table([{ t: 'Transaction id' }, { t: 'Proof of work', r: 1 }, { t: 'Waiting', r: 1 }], sRows, 'No seals waiting.')}</div>`, help('Phase one of a transaction: just its hash, with a small proof of work instead of a fee. What it spends stays hidden until it is revealed.'))}
+        ${bRows.length ? card(`Bond operations <span class="dim">(${fmtInt(bRows.length)})</span>`, `<div class="card-b">${table([{ t: 'Operation' }, { t: 'Bond' }, { t: 'Details' }], bRows)}</div>`, help('Registrations and delegations wait in this node\'s bond pool until a block takes them. They pay no fee.')) : ''}`;
 }
 
 // ── Supply ──────────────────────────────────────────────────────────────
@@ -2757,6 +2835,7 @@ async function showSupply(seq) {
         facts.push(['Next halving', `block ${fmtInt(s.next_halving_height)} · in ${fmtInt(left)} blocks (${fmtDuration(left)})`]);
     }
     if (s.tail_emission) facts.push(['Tail emission', `${s.tail_emission.per_block} MDS per block from block ${fmtInt(s.tail_emission.from_height)}`]);
+    if (s.never_issued > 0) facts.push(['Never issued', `${fmtG(s.never_issued)} gMDS <span class="dim">of ${fmtG(s.scheduled)} gMDS scheduled so far: subsidy blocks did not take under bonded proof of work</span> <a href="?q=bonds">Bonds ${ic('right')}</a>`]);
     if (s.holders != null) facts.push(['Holders', fmtInt(s.holders)]);
     if (s.unspent_coins != null) facts.push(['Unspent coins', fmtInt(s.unspent_coins)]);
     if (s.verified != null) facts.push(['Supply check', s.verified ? badge('ok', 'Adds up', 'check') + ' <span class="dim">unspent coins equal issued minus burned</span>' : badge('bad', 'Does not add up')]);
@@ -2785,6 +2864,305 @@ async function showSupply(seq) {
             ${stat('Burned', `${fmtG(s.burned != null ? s.burned : s.burned_genesis)} gMDS`, s.burned != null ? 'genesis and data burns' : 'genesis')}
         </div>${note}
         ${card('Issuance', `<div class="card-b">${kv(facts)}</div>`)}${rich}`;
+}
+
+// ── Bonds ───────────────────────────────────────────────────────────────
+// Bonded proof of work, from the node's /bond_* endpoints (rpc/bonds.rs).
+
+const BOND_TIP = 'From the registration height a block can name a registered bond delegated to the key that mines it. Once the subsidy taper starts, bonded blocks within their bond\'s quota keep the full subsidy and the rest earn less; both are valid.';
+const ROYALTY_TIP = 'The legacy royalty: 1/64 of the subsidy, paid to one bond on the legacy list (Midwimble\'s bonders when bonded proof of work was proposed), picked by height in proportion to value.';
+const OP_NAMES = { register: 'Registration', delegate: 'Delegation', seal: 'Bond seal' };
+
+async function fetchJson(url) {
+    try { const r = await fetch(url); return r.ok ? await r.json() : null; } catch (_) { return null; }
+}
+
+const bondBlockCache = new Map();
+/** A block's seal and bond operations, with their bond ids, its subsidy and
+ *  its royalty outputs. */
+async function getBondBlock(h) {
+    const c = bondBlockCache.get(h);
+    if (c && tipHeight - h >= 6) return c;
+    const d = await fetchJson(`/bond_block/${h}`);
+    if (d) {
+        bondBlockCache.delete(h);
+        bondBlockCache.set(h, d);
+        if (bondBlockCache.size > 200) bondBlockCache.delete(bondBlockCache.keys().next().value);
+    }
+    return d || c || null;
+}
+
+let lastBondParams = null;
+/** The heights and constants, and the quota price, floor and royalty for
+ *  the next block. */
+async function bondParams() {
+    if (lastBondParams && lastBondParams.height === tipHeight + 1) return lastBondParams;
+    return (lastBondParams = (await fetchJson('/bond_params')) || lastBondParams);
+}
+
+let lastBondQueue = null;
+async function loadBondQueue() { lastBondQueue = await fetchJson('/bond_queue'); }
+
+/** Tag the coinbase outputs that pay the legacy royalty. */
+function markRoyalty(n, bb) {
+    for (const i of (bb && bb.royalty && bb.royalty.outputs) || []) if (n.cb.outs[i]) n.cb.outs[i].royalty = true;
+}
+
+function bondLink(id, n = 8) {
+    if (!id) return '<span class="faint">—</span>';
+    return `<span class="who bondref">${ic('bond')}<a class="hash" href="${href.bond(id)}" title="Bond ${id}">${short(id, n)}</a></span>`;
+}
+function keyHash(h, n = 8) { return h ? `<span class="hash" title="${h}">${short(h, n)}</span>${copyBtn(h)}` : '<span class="faint">none</span>'; }
+
+/** What authorized a block. */
+function sealWho(s) {
+    if (!s.bondId) return `${badge('', 'No bond')} <span class="dim">an unbonded block</span>`;
+    return `${bondLink(s.bondId, 10)} <span class="dim">· delegation ${fmtInt(s.seq)}</span>`;
+}
+
+/** A height, linked once it is a block, with how far off it is if not. */
+function atBlock(h, next) {
+    if (h == null) return '<span class="faint">—</span>';
+    if (h < next) return `block <a class="mono" href="${href.block(h)}">${fmtInt(h)}</a>`;
+    if (h === next) return `block <span class="mono">${fmtInt(h)}</span> <span class="dim">(the next)</span>`;
+    return `block <span class="mono">${fmtInt(h)}</span> <span class="dim">(in ${fmtInt(h - next)}, ${fmtDuration(h - next)})</span>`;
+}
+
+function bondOpDetail(o) {
+    const key = r => `mining key <span class="hash" title="${r}">${short(r, 6)}</span>`;
+    if (o.op === 'register') {
+        return `${fmtAmt(o.value)} <span class="dim">· unlocks at ${fmtInt(o.unlock)} · ${o.miningRoot ? key(o.miningRoot) : 'no mining key'}${o.payout ? ' · royalty address set' : ''}</span>`;
+    }
+    if (o.op === 'delegate') {
+        return `<span class="dim">#${fmtInt(o.seq)} · ${o.miningRoot ? `${key(o.miningRoot)} until ${fmtInt(o.until)}` : 'no mining key: it stops mining'}</span>`;
+    }
+    return '';
+}
+
+/** Blocks a bond authorized in the last window against what its value covers. */
+function quotaCell(r) {
+    const used = r.window_blocks || 0, cap = r.capacity || 0;
+    const pct = cap ? Math.min(100, used / cap * 100) : 0;
+    return `<span class="mono">${fmtInt(used)} / ${fmtInt(cap)}</span> <span class="meter bar" title="${fmtInt(used)} of ${fmtInt(cap)}"><i style="width:${pct.toFixed(0)}%"></i></span>`;
+}
+
+/** [badge class, label, explanation] for a bond record at the next block. */
+function bondStatus(r, next, p) {
+    if (next >= r.eligible_until) return ['', 'Ended', `It stopped mining at block ${fmtInt(r.eligible_until)}, ahead of its unlock.`];
+    if (!r.mining_root) return ['', 'No miner', 'Not delegated to any mining key.'];
+    if (next >= r.delegate_until) return ['', 'Delegation ended', `Its delegation ended at block ${fmtInt(r.delegate_until)}.`];
+    if (next < r.eligible_from) return ['out', 'Waiting', `New registrations wait a window: it mines from block ${fmtInt(r.eligible_from)}.`];
+    if (p && next >= p.taper_height && !r.within_quota_next) return ['out', 'Over quota', 'Its next block would pass its quota and earn less subsidy, until older blocks leave the window.'];
+    return ['ok', 'Mining', 'It can authorize the next block.'];
+}
+
+function bondBlockCards(n, bb, h) {
+    const s = n.seal, rows = [];
+    if (s) {
+        if (s.bondId) rows.push(['Mining signature', `${fmtInt(s.sig)} bytes <span class="dim">by the bond's mining key, made after the proof of work</span>`, 'A one-time post-quantum (MSS) signature over the solved block, so it binds this block and no other.']);
+        rows.push(['Bond state root', `<span class="hash">${s.root}</span>${copyBtn(s.root)}`, 'Root of every bond record after this block. The block\'s midstate commits to it.']);
+        rows.push(['Bond seal', `<a href="${href.tx(h, s.index)}">transaction ${fmtInt(s.index)}</a> <span class="dim">· the block's last</span>`]);
+    }
+    if (bb) {
+        rows.push(['Subsidy', `${fmtAmt(bb.issued)} <span class="dim">of ${fmtAmtText(bb.scheduled_reward)} scheduled</span> ${bb.never_issued > 0 ? `<span class="dim">·</span> ${fmtAmtText(bb.never_issued)} <span class="dim">never issued</span>` : badge('ok', 'In full', 'check')}`,
+            'What the halving schedule allowed this block and what its coinbase took. What it did not take is never issued: no later block can claim it.']);
+        const r = bb.royalty;
+        if (r && r.owed_to) rows.push(['Legacy royalty', r.paid > 0
+            ? `${fmtAmt(r.paid)} <span class="dim">to</span> ${who(r.address, 8)} <span class="dim">for</span> ${bondLink(r.owed_to)}`
+            : `<span class="dim">owed to</span> ${bondLink(r.owed_to)} <span class="dim">· not paid, so never issued</span>`,
+            ROYALTY_TIP + ' It is paid only to a registered bond\'s payout address, out of subsidy the block earned.']);
+    }
+    const ops = bb ? (bb.operations || []).map(bondOpOf) : n.bondOps;
+    const opRows = ops.map(o => [`<a href="${href.tx(h, o.index)}">${OP_NAMES[o.op] || escHtml(o.op)}</a>`, o.bondId ? bondLink(o.bondId) : '<span class="dim">see it</span>', bondOpDetail(o)]);
+    return card('Bonded mining', `<div class="card-b">${kv(rows)}</div>`, `<a class="more" href="?q=bonds">All bonds</a>`)
+        + (opRows.length ? card(`Bond operations <span class="dim">(${fmtInt(opRows.length)})</span>`, `<div class="card-b">${table([{ t: 'Operation' }, { t: 'Bond' }, { t: 'Details' }], opRows)}</div>`,
+            help('Registrations and delegations, signed by each bond\'s owner key. A delegation takes effect from the next block.')) : '');
+}
+
+async function showBondTx(t, h, b, seq) {
+    const [bb, p] = await Promise.all([getBondBlock(h), bondParams()]);
+    if (stale(seq)) return;
+    const srv = bb && [bb.seal, ...(bb.operations || [])].find(x => x && x.index === t.index);
+    const o = srv ? Object.assign({}, t, bondOpOf(srv), { commitment: t.commitment, height: h }) : t;
+    const next = tipHeight + 1;
+    const where = [
+        ['Block', `<a class="mono" href="${href.block(h)}">${fmtInt(h)}</a> &nbsp;${confirmations(h)}`],
+        ['Timestamp', `${fmtAgo(b.timestamp)} <span class="dim">(${utc(b.timestamp)})</span>`],
+    ];
+    const keyRow = (none) => ['Mining key', o.miningRoot ? `<span class="hash">${o.miningRoot}</span>${copyBtn(o.miningRoot)} <span class="dim">until block ${fmtInt(o.until)}</span>` : `<span class="dim">${none}</span>`, 'The MSS root allowed to sign the blocks this bond authorizes.'];
+    let title, rows;
+    if (o.op === 'seal') {
+        title = 'Bond seal';
+        rows = [
+            ['Type', badge('', 'Bond seal'), 'The last transaction of every block from the registration height. It moves no coins.'],
+            ...where,
+            ['Authorized by', sealWho(o), BOND_TIP],
+            o.bondId ? ['Mining signature', `${fmtInt(o.sig)} bytes <span class="dim">by the bond's mining key</span>`, 'A one-time post-quantum (MSS) signature over the solved block, made after the proof of work.'] : null,
+            ['Bond state root', `<span class="hash">${o.root}</span>${copyBtn(o.root)}`, 'Root of every bond record after this block.'],
+        ];
+    } else if (o.op === 'register') {
+        title = 'Bond registration';
+        rows = [
+            ['Type', badge('rew', 'Registration'), 'Signed by the bond\'s owner key. It makes the bond\'s record; the coin stays where it is, locked until it unlocks.'],
+            ...where,
+            ['Bond', bondLink(o.bondId, 10)],
+            ['Value', fmtAmt(o.value)],
+            ['Unlocks at', atBlock(o.unlock, next)],
+            p ? ['Can mine', `from ${atBlock(h + p.window, next)} to ${atBlock(o.unlock - p.margin, next)}`, `A bond mines from ${fmtInt(p.window)} blocks after its registration until ${fmtInt(p.margin)} blocks before it unlocks.`] : null,
+            keyRow('none: registered without a miner'),
+            ['Owner key', keyHash(o.owner, 10), 'The MSS public key that signs this bond\'s registration, delegations and unbond.'],
+            o.payout ? ['Royalty to', who(o.payout, 10), ROYALTY_TIP] : o.legacy ? ['Royalty', '<span class="dim">none: registered without a payout address</span>', ROYALTY_TIP] : null,
+            ['Owner signature', `${fmtInt(o.sig)} bytes`],
+        ];
+    } else {
+        title = 'Bond delegation';
+        rows = [
+            ['Type', badge('', 'Delegation'), 'Signed by the bond\'s owner key: it changes who may mine with the bond.'],
+            ...where,
+            ['Bond', bondLink(o.bondId, 10)],
+            ['Delegation', `#${fmtInt(o.seq)}`],
+            keyRow('none: the bond stops mining'),
+            ['From', atBlock(h + 1, next)],
+            ['Owner signature', `${fmtInt(o.sig)} bytes`],
+        ];
+    }
+    rows.push(['Fold item', `<span class="hash">${o.commitment}</span>`, 'What the block\'s midstate folds in for this transaction. A bond seal\'s leaves out its signature, which comes after the proof of work.']);
+    view().innerHTML = `<div class="page-h"><h1>${title}</h1>${o.bondId ? `<span class="sub mono">${short(o.bondId, 10)}</span>` : ''}</div>
+        ${card('Overview', `<div class="card-b">${kv(rows)}</div>`)}`;
+}
+
+async function showBonds(seq) {
+    if (!tipHeight) await poll();
+    view().innerHTML = loading('Reading the bonds…');
+    const [p, list] = await Promise.all([bondParams(), fetchJson('/bonds'), loadBondQueue()]);
+    if (stale(seq)) return;
+    if (!p) return message('Bonds unavailable', '<p>This node did not answer <span class="mono">/bond_params</span>.</p>');
+    const next = p.height;
+    const stat = (k, v, sub, tip) => `<div class="stat"><div class="k">${k}${tip ? help(tip) : ''}</div><div class="v">${v}</div><div class="s">${sub || '&nbsp;'}</div></div>`;
+    const phase = next < p.register_height ? ['Not active', `bonds register from ${fmtInt(p.register_height)}`]
+        : next < p.taper_height ? ['Registration', `the taper starts at ${fmtInt(p.taper_height)}`]
+        : next < p.full_height ? ['Taper', `unbonded blocks earn less until ${fmtInt(p.full_height)}`]
+        : ['In force', 'unbonded blocks earn fees only'];
+    const ops = ((lastBondQueue && lastBondQueue.operations) || []).map(bondOpOf);
+    const bonds = ((list && list.bonds) || []).slice().sort((a, b) => (b.value - a.value) || (a.bond_id < b.bond_id ? -1 : 1));
+    const stats = `<div class="stats">
+        ${stat('Phase', phase[0], phase[1])}
+        ${stat('Quota price', fmtAmtText(p.quota_price), `of bond per block, per ${fmtInt(p.window)}`, 'A bond covers its value over this price in blocks per window at full subsidy: its quota.')}
+        ${stat('Smallest bond', fmtAmtText(p.min_bond_value), 'that can register now', `${fmtInt(p.q_min)} blocks of quota. Bonds are power-of-two coins.`)}
+        ${stat('Registered', fmtInt(p.registered), ops.length ? `${fmtInt(ops.length)} operation${ops.length === 1 ? '' : 's'} waiting` : 'bonds with a record')}
+        ${stat('Reward, bonded', fmtAmtText(p.scheduled_reward), 'next block, within quota')}
+        ${stat('Reward, unbonded', fmtAmtText(p.unbonded_reward), next < p.taper_height ? 'the same until the taper' : 'next block, without a bond')}
+        ${stat('Never issued', fmtAmtText(Number(p.never_issued)), 'withheld subsidy, unpaid royalties', 'Subsidy the schedule allowed and blocks did not take. Nothing can claim it later.')}
+        ${stat('Legacy list', fmtInt(p.legacy_bonds), p.legacy_bonds ? `${fmtAmtText(Number(p.legacy_value))} of bonds` : 'empty: no royalty is paid', ROYALTY_TIP)}
+    </div>`;
+    const rules = kv([
+        ['Registration', `from ${atBlock(p.register_height, next)}`, 'From here bonds register and every block ends with a bond seal.'],
+        ['Subsidy taper', `${atBlock(p.taper_height, next)} <span class="dim">to</span> ${atBlock(p.full_height, next)}`, 'Over this span unbonded blocks, and blocks past their bond\'s quota, earn less subsidy, and from its end none. Fees are never touched.'],
+        ['Bonded share', `${(p.phi_ppm / 1e4).toLocaleString('en', { maximumFractionDigits: 2 })}% of the supply <span class="dim">· rising until block ${fmtInt(p.phi_ramp_end)}</span>`, 'The quota price is this share of the scheduled supply over the window: bonds worth that share cover every block of a window.'],
+        ['Window', `${fmtInt(p.window)} blocks <span class="dim">(${fmtDuration(p.window)})</span>`, 'Quota counts the blocks a bond authorized in the last window, and a new registration waits one window before it mines.'],
+        ['Margin', `${fmtInt(p.margin)} blocks <span class="dim">(${fmtDuration(p.margin)})</span>`, 'A bond stops mining this long before it unlocks.'],
+        ['Legacy royalty', `1/${fmtInt(2 ** p.royalty_shift)} of the subsidy from ${atBlock(p.royalty_from, next)}${p.royalty_owed_to ? ` <span class="dim">· the next block owes</span> ${bondLink(p.royalty_owed_to)}` : ''}`, ROYALTY_TIP],
+        p.mining_root ? ['This node mines', `with key ${keyHash(p.mining_root, 10)}`] : null,
+    ]);
+    const shown = bonds.slice(0, 500);
+    const rows = shown.map(r => {
+        const [cls, text, tip] = bondStatus(r, next, p);
+        return [bondLink(r.bond_id), fmtAmt(r.value), `<span title="${escHtml(tip)}">${badge(cls, text)}</span>`, quotaCell(r),
+            `<span class="mono dim">${fmtInt(r.eligible_from)} – ${fmtInt(r.eligible_until)}</span>`, r.legacy ? badge('rew', r.payout ? 'Legacy, paid' : 'Legacy') : ''];
+    });
+    const qRows = ops.map(o => [OP_NAMES[o.op] || escHtml(o.op), bondLink(o.bondId), bondOpDetail(o)]);
+    view().innerHTML = `<div class="page-h"><h1>Mining bonds</h1><span class="sub">bonded proof of work · next block ${fmtInt(next)}</span></div>
+        ${stats}
+        ${card('Rules', `<div class="card-b">${rules}</div>`, `<a class="more" href="?q=api">API</a>`)}
+        ${qRows.length ? card(`Waiting for a block <span class="dim">(${fmtInt(qRows.length)})</span>`, `<div class="card-b">${table([{ t: 'Operation' }, { t: 'Bond' }, { t: 'Details' }], qRows)}</div>`) : ''}
+        ${card(`Registered bonds <span class="dim">(${fmtInt(bonds.length)})</span>`, `<div class="card-b">${table([{ t: 'Bond' }, { t: 'Value', r: 1 }, { t: 'Status' }, { t: 'Quota used' }, { t: 'Mines' }, { t: 'Legacy' }], rows,
+            next < p.register_height ? `Bonds register from block ${fmtInt(p.register_height)}.` : 'No bond is registered yet.')}${bonds.length > shown.length ? `<div class="note">The ${fmtInt(shown.length)} largest of ${fmtInt(bonds.length)}. <span class="mono">/bonds</span> lists them all.</div>` : ''}</div>`,
+            help('Largest first. Quota used: blocks it authorized in the last window, against the blocks its value covers.'))}`;
+}
+
+async function showBond(id, seq, data, results) {
+    if (!tipHeight) await poll();
+    if (data === undefined) {
+        view().innerHTML = loading('Reading the bond…');
+        data = await fetchJson('/bond/' + id);
+    }
+    const p = await bondParams();
+    if (stale(seq)) return;
+    const next = (data && data.height) || tipHeight + 1;
+    const r = data && data.record;
+    const queued = ((data && data.queued) || []).map(op => normBondTx(op, null, null, null));
+    const idRow = ['Bond id', `<span class="hash">${id}</span>${copyBtn(id)}`, 'The coin id of the locked bond coin.'];
+    const coinRow = ['The coin', `<a href="${href.coin(id)}">where it was made, and whether it is spent</a>`];
+    let rows;
+    if (r) {
+        const [cls, text, tip] = bondStatus(r, next, p);
+        rows = [
+            idRow,
+            ['Status', badge(cls, text), tip],
+            ['Value', `${fmtAmt(r.value)} <span class="dim">· covers ${fmtInt(r.capacity)} block${r.capacity === 1 ? '' : 's'} per window</span>`, 'Its quota: the blocks per window it can authorize at full subsidy, its value over the quota price.'],
+            ['Quota used', `${quotaCell(r)} <span class="dim">in the last ${fmtInt(p ? p.window - 1 : 0)} blocks</span>`],
+            ['Can mine', `from ${atBlock(r.eligible_from, next)} to ${atBlock(r.eligible_until, next)}`],
+            ['Mining key', r.mining_root ? `<span class="hash">${r.mining_root}</span>${copyBtn(r.mining_root)} <span class="dim">until block ${fmtInt(r.delegate_until)} · delegation ${fmtInt(r.delegate_seq)}</span>` : '<span class="dim">none</span>', 'The MSS root that signs the blocks this bond authorizes. The owner changes it with a delegation.'],
+            ['Owner key', keyHash(r.owner, 10), 'The MSS public key that signs registrations, delegations and the unbond.'],
+            r.legacy ? ['Legacy royalty', r.payout ? `paid to ${who(r.payout, 10)}` : '<span class="dim">on the list, with no payout address: its royalties are never issued</span>', ROYALTY_TIP] : null,
+            coinRow,
+        ];
+    } else {
+        rows = [
+            idRow,
+            ['Status', queued.length ? badge('out', 'Registration waiting') : badge('', 'Not registered'),
+                queued.length ? 'Its registration waits in this node\'s bond pool for a block.' : 'No record now: it never registered, or its lock ended and the record went with it.'],
+            coinRow,
+        ];
+    }
+    const qRows = queued.map(o => [OP_NAMES[o.op] || escHtml(o.op), bondOpDetail(o)]);
+    view().innerHTML = `<div class="page-h"><h1>Mining bond</h1><span class="sub mono">${short(id, 10)}</span></div>
+        ${card('Overview', `<div class="card-b">${kv(rows)}</div>`, `<a class="more" href="?q=bonds">All bonds</a>`)}
+        ${qRows.length ? card(`Waiting for a block <span class="dim">(${fmtInt(qRows.length)})</span>`, `<div class="card-b">${table([{ t: 'Operation' }, { t: 'Details' }], qRows)}</div>`) : ''}
+        ${card('History', `<div class="card-b" id="bond-history">${loading('Searching the last 5,000 blocks…')}${results ? '' : powBar()}</div>`,
+            help('Where the coin was made and spent, its registration, delegations and the blocks it authorized, in the last 5,000 blocks. A search returns its newest 50 matches.'))}`;
+    if (!results) {
+        try { results = await cachedSearch(id); }
+        catch (e) {
+            const el = $('bond-history');
+            if (el && !stale(seq)) el.innerHTML = `<div class="empty">${escHtml(e.message)}</div>`;
+            return;
+        }
+        if (stale(seq)) return;
+    }
+    paintBondHistory(results);
+}
+
+function paintBondHistory(results) {
+    const el = $('bond-history');
+    if (!el) return;
+    const label = { 'Bond registered': 'Registered', 'Bond delegation changed': 'Delegation', 'Block mined with this bond': 'Authorized the block' };
+    const ev = results.filter(r => r.result_type === 'bond' || r.result_type === 'output_coin_id' || r.result_type === 'input_coin_id');
+    if (!ev.length) { el.innerHTML = '<div class="empty">Nothing in the last 5,000 blocks.</div>'; return; }
+    const what = r => r.result_type === 'output_coin_id' ? 'Bond coin made' : r.result_type === 'input_coin_id' ? 'Bond coin spent' : (label[r.detail] || escHtml(r.detail));
+    const isSeal = r => r.detail === 'Block mined with this bond';
+    const mined = ev.filter(isSeal).length;
+    // Newest first; a run of blocks it authorized, one after another, is one row.
+    const runs = [];
+    for (const r of ev) {
+        const last = runs[runs.length - 1];
+        if (isSeal(r) && last && last.seal && last.lo === r.height + 1) { last.lo = r.height; last.n++; continue; }
+        runs.push(isSeal(r) ? { seal: true, hi: r.height, lo: r.height, n: 1, r } : { r });
+    }
+    const blk = h => `<a class="mono" href="${href.block(h)}">${fmtInt(h)}</a>`;
+    const rows = runs.map(x => x.seal && x.n > 1
+        ? [`${blk(x.lo)} <span class="dim">–</span> ${blk(x.hi)}`, `Authorized ${fmtInt(x.n)} blocks`, '']
+        : [blk(x.r.height), what(x.r), x.r.tx_index != null ? `<a href="${href.tx(x.r.height, x.r.tx_index)}">transaction ${fmtInt(x.r.tx_index)}</a>` : '']);
+    el.innerHTML = `${mined ? `<div class="note">${fmtInt(mined)} block${mined === 1 ? '' : 's'} authorized among these ${fmtInt(ev.length)} matches.</div>` : ''}${table([{ t: 'Block' }, { t: 'What' }, { t: 'Where' }], rows)}`;
+}
+
+/** A coin by id, whatever else the id names (a bond's page links here). */
+async function showCoinById(id, seq) {
+    view().innerHTML = loading('Finding the coin…') + powBar();
+    let results = [];
+    try { results = await cachedSearch(id); } catch (_) {}
+    if (stale(seq)) return;
+    return showCoin(id, results, seq);
 }
 
 // ── Burns ───────────────────────────────────────────────────────────────
@@ -3028,6 +3406,7 @@ function showLearn() {
         ['0x… address', '72 hex characters', '64 characters of address and 8 of checksum. A typo fails the checksum instead of sending to nowhere.'],
         ['Smart contracts', 'Scripts and covenants', 'Every address is the hash of a script. Covenants can require where coins go, which is how swaps, bonds and names work.'],
         ['ENS / SNS', '.mds names', 'nick.mds points at addresses and other records. Payments to a name go to the first address it lists that can be paid.'],
+        ['Proof of stake, validators', 'Bonded proof of work', 'Blocks are still mined. A miner can name a registered bond, locked MDS delegated to its key; once the subsidy taper starts, blocks without one earn less subsidy. Fees are never touched.'],
         ['Finality', 'Settle depth', 'Blocks become final once enough sequential proof of work is built on them. The explorer shows how deep each block is.'],
         ['Bridged ETH', 'Atomic swaps', 'MDS trades for ETH on Base through hash-locked swaps in the desktop wallet: both sides are paid or both get their money back, with no bridge holding funds.'],
     ];
@@ -3062,6 +3441,12 @@ function showApi() {
         ['/burns/payload?purpose=&subject=&label=', 'the bytes of an MSB-1 burn, to build one yourself'],
         ['/mempool', 'what is waiting'],
         ['/supply, /supply/circulating', 'supply figures'],
+        ['/bond_params', 'bonded proof of work: heights, quota price, floor and royalty for the next block'],
+        ['/bonds', 'every registered bond, with its quota use'],
+        ['/bond/:id', 'one bond: its record and any operation waiting for it'],
+        ['/bond_block/:height', 'a block\'s bond seal, bond operations, subsidy and royalty'],
+        ['/bond_queue', 'registrations and delegations waiting for a block'],
+        ['/legacy_bond/:id', 'a coin\'s entry on the legacy royalty list, or 404'],
         ['/richlist?limit=', 'the largest holders'],
     ];
     view().innerHTML = `<div class="page-h"><h1>API</h1><span class="sub">plain JSON over HTTP from this node</span></div>
@@ -3089,6 +3474,7 @@ async function poll() {
         }
         if (page === 'home') paintHome();
         if (page === 'mempool' && !document.hidden) {
+            await loadBondQueue();
             // Repaint in place without moving the reader.
             const y = window.scrollY;
             paintMempool();

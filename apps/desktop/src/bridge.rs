@@ -143,6 +143,11 @@ pub enum Action {
     MwbRescan { from: u64 },
     RegisterBond { id: String },
     LoadBondRules,
+    /// Midstate's bonded proof of work, and this app's node's mining key.
+    LoadBondedPow,
+    CreateMiningKey,
+    MidstateRegister { id: String, target: DelegateTarget },
+    MidstateDelegate { id: String, target: DelegateTarget },
     CopyCoBondFile { id: String },
     LoadRentals,
     PostOffer { days: u64, rent: u64 },
@@ -262,6 +267,7 @@ pub enum Msg {
     MwbCoins(Vec<MwbCoinView>),
     MwbRescanOk,
     BondRules(BondRulesView),
+    BondedPow(BondedPowView),
     /// The bond rental market, this wallet's offers and rented bonds.
     Rentals(RentalsView),
     /// A rental action finished; the text says what happened.
@@ -369,6 +375,7 @@ impl Action {
             LoadMwbHistory => LoadMwbHistory,
             LoadMwbCoins => LoadMwbCoins,
             LoadBondRules => LoadBondRules,
+            LoadBondedPow => LoadBondedPow,
             LoadRentals => LoadRentals,
             LoadPlans => LoadPlans,
             _ => return None,
@@ -698,6 +705,16 @@ fn perform(
             Action::MwbRescan { from } => run!("rescan MDW", h.mwb_rescan(from), |_| Msg::MwbRescanOk),
             Action::RegisterBond { id } => run!("register bond", h.register_bond(id), Msg::BondDone),
             Action::LoadBondRules => run!("bond rules", h.bond_rules(), Msg::BondRules),
+            Action::LoadBondedPow => run!("bonded mining", h.bonded_pow(), Msg::BondedPow),
+            Action::CreateMiningKey => run!("mining key", h.create_mining_key(), |_| {
+                Msg::BondDone("Making this computer's mining key: it takes a few minutes.".into())
+            }),
+            Action::MidstateRegister { id, target } => {
+                run!("register with Midstate", h.midstate_register(id, target), Msg::BondDone)
+            }
+            Action::MidstateDelegate { id, target } => {
+                run!("delegate bond", h.midstate_delegate(id, target), Msg::BondDone)
+            }
             Action::LoadRentals => run!("rentals", h.rentals(), Msg::Rentals),
             Action::PostOffer { days, rent } => run!("offer a bond", h.post_offer(days, rent), |_| {
                 Msg::RentalDone(

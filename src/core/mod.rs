@@ -43,3 +43,9 @@ pub mod address_kind;
 // MSB-1: burns that back a name, a key, a pool or a hub, or notarize a
 // document, weighed in block rewards. Client-side: no consensus rule.
 pub mod burns;
+
+// MIP bonded PoW: the subsidy arithmetic (`bonded_pow`) and the bond state,
+// transactions and per-block rules built on it (`bonds`). Hard fork at
+// `bonded_pow::REGISTER_HEIGHT`. See docs/MIPs/MIP-bonded-pow.md.
+pub mod bonded_pow;
+pub mod bonds;

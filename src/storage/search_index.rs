@@ -99,6 +99,7 @@ pub fn block_level_items(batch: &Batch) -> Vec<[u8; 32]> {
                 out.push(*salt);
             }
             Transaction::Commit { .. } => {}   // commitments ARE in the filter
+            Transaction::Bond(_) => {}
         }
     }
     out.sort_unstable();

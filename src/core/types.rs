@@ -249,6 +249,13 @@ pub struct State {
     /// Not part of any consensus hash (see [`CoinbaseWindow`]).
     #[serde(default)]
     pub coinbase_window: CoinbaseWindow,
+    /// Bonded proof of work (`core::bonds`): registered bonds, the quota
+    /// ring and the never-issued counter. Empty below
+    /// `bonded_pow::REGISTER_HEIGHT`; committed by each block's seal from
+    /// there. States saved before it existed load without it
+    /// (`storage::deserialize_state`).
+    #[serde(default)]
+    pub bonds: crate::core::bonds::BondState,
 }
 
 /// The coinbase outputs of the last `COINBASE_MATURITY - 1` blocks, by the
@@ -462,6 +469,7 @@ impl State {
             header_hash: initial_midstate,
              burned_wots: UtxoAccumulator::new(),
             coinbase_window: CoinbaseWindow::default(),
+            bonds: Default::default(),
         };
         (state, genesis_coinbase)
     }
@@ -520,6 +528,9 @@ impl Batch {
                     hasher.update(salt);
                     let tx_hash = *hasher.finalize().as_bytes();
                     midstate = hash_concat(&midstate, &tx_hash);
+                }
+                Transaction::Bond(b) => {
+                    midstate = hash_concat(&midstate, &crate::core::bonds::commit_hash(b));
                 }
             }
         }
@@ -742,7 +753,10 @@ impl CoinbaseOutput {
 // ── Transaction ─────────────────────────────────────────────────────────────
 
 /// A transaction is either a Commit or a Reveal
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+///
+/// Serialized by hand (below) only to give [`Transaction::Bond`] a second key
+/// in human-readable formats; the binary encoding is exactly the derived one.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Transaction {
     /// Phase 1: Register a commitment binding inputs to outputs.
     Commit {
@@ -773,13 +787,164 @@ pub enum Transaction {
         /// Salt used when computing the commitment.
         salt: [u8; 32],
     },
+
+    /// Bonded proof of work (`core::bonds`): bond registrations and
+    /// delegations, and the seal that ends every block from
+    /// `bonded_pow::REGISTER_HEIGHT`. Appended last, so every other variant
+    /// keeps its encoding, and invalid in any block below that height.
+    Bond(crate::core::bonds::BondTx),
+}
+
+// ── Transaction encoding ──────────────────────────────────────────────────
+//
+// The binary form (bincode: storage, the network, sizes) is what the derive
+// would give: variant index, then fields in order. The human-readable form
+// (JSON: RPC, templates) is the derive's too, except for `Bond`, which also
+// carries its midstate fold item under a `Commit` key:
+//
+//   {"Bond": {...}, "Commit": {"commitment": <fold item>}}
+//
+// Midwimble rebuilds a midstate block's fold from its JSON to merge-mine it
+// (`auxpow::ParentTemplate::from_midstate_json`) and to prove anchors in it
+// (`anchor::midstate_fold_items`). Its parser reads a `Commit` key as an item
+// to fold and fails on kinds it does not know, so with the alias every
+// Midwimble release folds a bonded block correctly, unchanged. Nothing trusts
+// the alias: midstate recomputes the item, and a wrong one only makes
+// Midwimble's own check against the node's mining hash fail. On input the
+// alias is accepted and ignored.
+
+impl Serialize for Transaction {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeStructVariant};
+        match self {
+            Transaction::Commit { commitment, spam_nonce } => {
+                let mut v = s.serialize_struct_variant("Transaction", 0, "Commit", 2)?;
+                v.serialize_field("commitment", commitment)?;
+                v.serialize_field("spam_nonce", spam_nonce)?;
+                v.end()
+            }
+            Transaction::Reveal { inputs, witnesses, outputs, salt } => {
+                let mut v = s.serialize_struct_variant("Transaction", 1, "Reveal", 4)?;
+                v.serialize_field("inputs", inputs)?;
+                v.serialize_field("witnesses", witnesses)?;
+                v.serialize_field("outputs", outputs)?;
+                v.serialize_field("salt", salt)?;
+                v.end()
+            }
+            Transaction::Consolidate { inputs, witness, outputs, salt } => {
+                let mut v = s.serialize_struct_variant("Transaction", 2, "Consolidate", 4)?;
+                v.serialize_field("inputs", inputs)?;
+                v.serialize_field("witness", witness)?;
+                v.serialize_field("outputs", outputs)?;
+                v.serialize_field("salt", salt)?;
+                v.end()
+            }
+            Transaction::Bond(b) if s.is_human_readable() => {
+                #[derive(Serialize)]
+                struct FoldAlias {
+                    commitment: [u8; 32],
+                }
+                let mut m = s.serialize_map(Some(2))?;
+                m.serialize_entry("Bond", b)?;
+                m.serialize_entry("Commit", &FoldAlias { commitment: crate::core::bonds::commit_hash(b) })?;
+                m.end()
+            }
+            Transaction::Bond(b) => s.serialize_newtype_variant("Transaction", 3, "Bond", b),
+        }
+    }
+}
+
+/// The derived binary decoding.
+#[derive(Deserialize)]
+#[serde(rename = "Transaction")]
+enum TransactionWire {
+    Commit { commitment: [u8; 32], spam_nonce: u64 },
+    Reveal { inputs: Vec<InputReveal>, witnesses: Vec<Witness>, outputs: Vec<OutputData>, salt: [u8; 32] },
+    Consolidate { inputs: Vec<InputReveal>, witness: Witness, outputs: Vec<OutputData>, salt: [u8; 32] },
+    Bond(crate::core::bonds::BondTx),
+}
+
+/// The human-readable decoding: one variant key, or `Bond` with its alias.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TransactionJson {
+    #[serde(rename = "Commit", default)]
+    commit: Option<CommitJson>,
+    #[serde(rename = "Reveal", default)]
+    reveal: Option<RevealJson>,
+    #[serde(rename = "Consolidate", default)]
+    consolidate: Option<ConsolidateJson>,
+    #[serde(rename = "Bond", default)]
+    bond: Option<crate::core::bonds::BondTx>,
+}
+
+#[derive(Deserialize)]
+struct CommitJson {
+    commitment: [u8; 32],
+    #[serde(default)]
+    spam_nonce: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct RevealJson {
+    inputs: Vec<InputReveal>,
+    witnesses: Vec<Witness>,
+    outputs: Vec<OutputData>,
+    salt: [u8; 32],
+}
+
+#[derive(Deserialize)]
+struct ConsolidateJson {
+    inputs: Vec<InputReveal>,
+    witness: Witness,
+    outputs: Vec<OutputData>,
+    salt: [u8; 32],
+}
+
+impl<'de> Deserialize<'de> for Transaction {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        if !d.is_human_readable() {
+            return Ok(match TransactionWire::deserialize(d)? {
+                TransactionWire::Commit { commitment, spam_nonce } => Transaction::Commit { commitment, spam_nonce },
+                TransactionWire::Reveal { inputs, witnesses, outputs, salt } => {
+                    Transaction::Reveal { inputs, witnesses, outputs, salt }
+                }
+                TransactionWire::Consolidate { inputs, witness, outputs, salt } => {
+                    Transaction::Consolidate { inputs, witness, outputs, salt }
+                }
+                TransactionWire::Bond(b) => Transaction::Bond(b),
+            });
+        }
+        let j = TransactionJson::deserialize(d)?;
+        match (j.bond, j.commit, j.reveal, j.consolidate) {
+            (Some(b), _, None, None) => Ok(Transaction::Bond(b)),
+            (None, Some(c), None, None) => Ok(Transaction::Commit {
+                commitment: c.commitment,
+                spam_nonce: c.spam_nonce.ok_or_else(|| D::Error::missing_field("spam_nonce"))?,
+            }),
+            (None, None, Some(r), None) => Ok(Transaction::Reveal {
+                inputs: r.inputs,
+                witnesses: r.witnesses,
+                outputs: r.outputs,
+                salt: r.salt,
+            }),
+            (None, None, None, Some(c)) => Ok(Transaction::Consolidate {
+                inputs: c.inputs,
+                witness: c.witness,
+                outputs: c.outputs,
+                salt: c.salt,
+            }),
+            _ => Err(D::Error::custom("a transaction has exactly one kind")),
+        }
+    }
 }
 
 impl Transaction {
     /// Coin IDs this transaction spends.
     pub fn input_coin_ids(&self) -> Vec<[u8; 32]> {
         match self {
-            Transaction::Commit { .. } => vec![],
+            Transaction::Commit { .. } | Transaction::Bond(_) => vec![],
             Transaction::Reveal { inputs, .. } | Transaction::Consolidate { inputs, .. } => {
                 inputs.iter().map(|i| i.coin_id()).collect()
             }
@@ -789,7 +954,7 @@ impl Transaction {
     /// Output coin IDs this transaction creates.
     pub fn output_coin_ids(&self) -> Vec<[u8; 32]> {
         match self {
-            Transaction::Commit { .. } => vec![],
+            Transaction::Commit { .. } | Transaction::Bond(_) => vec![],
             Transaction::Reveal { outputs, .. } | Transaction::Consolidate { outputs, .. } => {
                 outputs.iter().filter_map(|o| o.coin_id()).collect()
             }
@@ -864,7 +1029,7 @@ impl Transaction {
     ///   both rely on it; see `allows_zero_value`.
     pub fn fee(&self) -> u64 {
         match self {
-            Transaction::Commit { .. } => 0,
+            Transaction::Commit { .. } | Transaction::Bond(_) => 0,
             Transaction::Reveal { inputs, outputs, .. } | Transaction::Consolidate { inputs, outputs, .. } => {
                 let in_sum = inputs.iter()
                     .try_fold(0u64, |acc, i| acc.checked_add(i.value))
@@ -1866,5 +2031,98 @@ mod tests {
         let after = st.header();
         assert_eq!(compute_header_hash(&before), compute_header_hash(&after));
         assert_eq!(before.state_root, after.state_root);
+    }
+}
+
+/// `Transaction::Bond` encodings: bincode is the derive's for every variant,
+/// JSON adds the fold-item alias Midwimble's parsers read, and both round-trip.
+#[cfg(test)]
+mod bond_encoding_tests {
+    use super::*;
+    use crate::core::bonds::{commit_hash, BondTx, MineAuth};
+
+    /// What `#[derive(Serialize)]` gave `Transaction` before the hand-written
+    /// impl, with `Bond` appended.
+    #[derive(Serialize)]
+    enum Derived {
+        Commit { commitment: [u8; 32], spam_nonce: u64 },
+        #[allow(dead_code)]
+        Reveal { inputs: Vec<InputReveal>, witnesses: Vec<Witness>, outputs: Vec<OutputData>, salt: [u8; 32] },
+        #[allow(dead_code)]
+        Consolidate { inputs: Vec<InputReveal>, witness: Witness, outputs: Vec<OutputData>, salt: [u8; 32] },
+        Bond(BondTx),
+    }
+
+    fn seal() -> BondTx {
+        BondTx::Seal { mine: Some(MineAuth { bond_id: [1; 32], delegate_seq: 2 }), root: [3; 32], sig: vec![4, 5] }
+    }
+
+    /// Midwimble's `auxpow::tx_fold_item`, on the JSON it reads.
+    fn midwimble_fold_item(tx: &serde_json::Value) -> Option<[u8; 32]> {
+        let c = tx.get("Commit")?;
+        let bytes: Vec<u8> = c["commitment"].as_array()?.iter().map(|b| b.as_u64().unwrap() as u8).collect();
+        bytes.try_into().ok()
+    }
+
+    #[test]
+    fn binary_encoding_is_the_derived_one() {
+        let commit = Transaction::Commit { commitment: [9; 32], spam_nonce: 77 };
+        assert_eq!(
+            bincode::serialize(&commit).unwrap(),
+            bincode::serialize(&Derived::Commit { commitment: [9; 32], spam_nonce: 77 }).unwrap()
+        );
+        let bond = Transaction::Bond(seal());
+        let bytes = bincode::serialize(&bond).unwrap();
+        assert_eq!(bytes, bincode::serialize(&Derived::Bond(seal())).unwrap());
+        assert_eq!(&bytes[..4], &3u32.to_le_bytes(), "Bond is variant 3");
+        assert_eq!(bincode::deserialize::<Transaction>(&bytes).unwrap(), bond);
+        let back: Transaction = bincode::deserialize(&bincode::serialize(&commit).unwrap()).unwrap();
+        assert_eq!(back, commit);
+    }
+
+    #[test]
+    fn json_carries_the_fold_item_for_midwimble() {
+        let commit = Transaction::Commit { commitment: [9; 32], spam_nonce: 77 };
+        let cj = serde_json::to_value(&commit).unwrap();
+        assert_eq!(cj, serde_json::to_value(Derived::Commit { commitment: [9; 32], spam_nonce: 77 }).unwrap());
+        assert_eq!(serde_json::from_value::<Transaction>(cj).unwrap(), commit);
+
+        let b = seal();
+        let tx = Transaction::Bond(b.clone());
+        let j = serde_json::to_value(&tx).unwrap();
+        assert_eq!(midwimble_fold_item(&j), Some(commit_hash(&b)));
+        assert_eq!(serde_json::from_value::<Transaction>(j.clone()).unwrap(), tx);
+        // Without the alias, as the derive would write it, it reads too.
+        let plain = serde_json::to_value(Derived::Bond(b.clone())).unwrap();
+        assert_eq!(serde_json::from_value::<Transaction>(plain).unwrap(), tx);
+        // A wrong alias is ignored, not trusted.
+        let mut wrong = j;
+        wrong["Commit"]["commitment"] = serde_json::to_value([0u8; 32]).unwrap();
+        assert_eq!(serde_json::from_value::<Transaction>(wrong).unwrap(), tx);
+        // Two kinds, or none, is not a transaction.
+        assert!(serde_json::from_str::<Transaction>("{}").is_err());
+        assert!(serde_json::from_str::<Transaction>(r#"{"Commit":{"commitment":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}}"#).is_err());
+        assert!(serde_json::from_str::<Transaction>(r#"{"Other":{}}"#).is_err());
+    }
+
+    #[test]
+    fn a_batch_header_folds_bond_transactions_like_apply() {
+        let mut state = State::genesis().0;
+        let batch = Batch {
+            prev_midstate: state.midstate,
+            prev_header_hash: state.header_hash,
+            transactions: vec![Transaction::Bond(seal())],
+            extension: Extension { nonce: 0, final_hash: [0; 32] },
+            coinbase: vec![],
+            timestamp: 0,
+            target: [0xff; 32],
+            state_root: [0; 32],
+        };
+        crate::core::transaction::apply_transaction(&mut state, &batch.transactions[0]).unwrap();
+        assert_eq!(batch.header().post_tx_midstate, state.midstate);
+        // Round trip through JSON, as a pool or Midwimble hands a template back.
+        let j = serde_json::to_string(&batch).unwrap();
+        let back: Batch = serde_json::from_str(&j).unwrap();
+        assert_eq!(back.header().post_tx_midstate, state.midstate);
     }
 }

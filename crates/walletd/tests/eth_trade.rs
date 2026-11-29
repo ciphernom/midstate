@@ -189,6 +189,7 @@ impl Sim {
                 header_hash: [0; 32],
                 burned_wots: UtxoAccumulator::new(),
                 coinbase_window: Default::default(),
+                bonds: Default::default(),
             },
             reveals: Vec::new(),
             base: SimBase::default(),

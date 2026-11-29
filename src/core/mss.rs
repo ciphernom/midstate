@@ -221,7 +221,7 @@ pub fn keygen_random() -> Result<MssKeypair> {
 // ── Signing ─────────────────────────────────────────────────────────────────
 
 impl MssKeypair {
-    pub fn remaining(&self) -> u64 { (1u64 << self.height) - self.next_leaf }
+    pub fn remaining(&self) -> u64 { (1u64 << self.height).saturating_sub(self.next_leaf) }
     pub fn used(&self) -> u64 { self.next_leaf }
     pub fn public_key(&self) -> MasterPublicKey { self.master_pk }
 

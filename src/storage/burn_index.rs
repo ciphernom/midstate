@@ -205,7 +205,7 @@ pub fn rows_of(batch: &Batch) -> Vec<Row> {
     for (i, tx) in batch.transactions.iter().enumerate() {
         let outputs = match tx {
             Transaction::Reveal { outputs, .. } | Transaction::Consolidate { outputs, .. } => outputs,
-            Transaction::Commit { .. } => continue,
+            Transaction::Commit { .. } | Transaction::Bond(_) => continue,
         };
         for (payload, value) in burns::burns_of(outputs) {
             if value > 0 || Kind::of(&payload) == Kind::Backing {

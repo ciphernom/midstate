@@ -185,16 +185,17 @@ contract MidstateTokenSwap {
     //  reservation's deadline. A bid is reserved once, ever, and a replacement
     //  takes a fresh secret (_hashlockUsed).
     //
-    //  The fill bond is in the token: the seller stakes it when reserving and
-    //  gets it back with the escrow, or forfeits it to the maker if the
-    //  reservation lapses unclaimed.
+    //  The fill bond is in the token, at least 1% of the escrow: the seller
+    //  stakes it when reserving and gets it back with the escrow, or forfeits
+    //  it if the reservation lapses unclaimed. A forfeited bond stays in this
+    //  contract rather than going to the maker (see forfeitedBonds).
     // ─────────────────────────────────────────────────────────────────────────
 
     struct Bid {
-        address payable maker;   // token escrower (MDS buyer); refunds + forfeited bonds go here
+        address payable maker;   // token escrower (MDS buyer); refunds go here
         address payable filler;  // seller holding the (single) reservation; 0 while open
         uint256 amount;          // token units escrowed for the seller
-        uint256 fillBond;        // token units a seller must stake to reserve (may be 0)
+        uint256 fillBond;        // token units a seller must stake to reserve (>= 1% of amount)
         uint64  mdsAmount;       // MDS units the maker expects locked on Midstate
         uint64  expiry;          // unix time after which the bid can no longer be reserved
         uint64  fillDeadline;    // unix time the active reservation (and claim window) ends
@@ -206,6 +207,26 @@ contract MidstateTokenSwap {
     mapping(bytes32 => Bid) public bids;
     uint256 private _bidNonce;
     mapping(bytes32 => bool) private _hashlockUsed;
+
+    /// A bid's fill bond is at least 1/MIN_BOND_DIVISOR of its escrow.
+    uint256 public constant MIN_BOND_DIVISOR = 100;
+
+    /// Bonds of lapsed reservations. They stay in this contract for good:
+    /// paid to the maker, they made a maker who never claims the MDS (so the
+    /// reservation lapses) richer by the seller's bond, though the seller had
+    /// delivered; paid back to the seller, reserving and vanishing would be
+    /// free again. The contract cannot tell which side failed, so neither
+    /// side gains from it.
+    uint256 public forfeitedBonds;
+
+    event BondForfeited(bytes32 indexed bidId, address indexed filler, uint256 amount);
+
+    /// Hashlocks are spent per maker: a maker never reuses their own secret,
+    /// and nobody can use up someone else's by copying it from a pending
+    /// createBid.
+    function _hashlockKey(address maker, bytes32 hashlock) private pure returns (bytes32) {
+        return keccak256(abi.encode(maker, hashlock));
+    }
 
     event BidCreated(
         bytes32 indexed bidId,
@@ -269,11 +290,14 @@ contract MidstateTokenSwap {
         require(amount > 0, "no value");
         require(mdsAmount > 0, "no mds amount");
         require(hashlock != bytes32(0), "bad hashlock");
-        require(!_hashlockUsed[hashlock], "hashlock reused");
+        require(!_hashlockUsed[_hashlockKey(msg.sender, hashlock)], "hashlock reused");
+        // Without a bond anyone can reserve the bid for nothing, freezing the
+        // escrow until the window ends and the bid for good.
+        require(fillBond >= amount / MIN_BOND_DIVISOR, "bond below 1% of escrow");
         require(makerMdsAddr != bytes32(0), "bad mds addr");
         require(ttl >= 1 hours && ttl <= 90 days, "bad ttl");
 
-        _hashlockUsed[hashlock] = true;
+        _hashlockUsed[_hashlockKey(msg.sender, hashlock)] = true;
         uint64 expiry = uint64(block.timestamp + ttl);
 
         bidId = keccak256(
@@ -353,7 +377,8 @@ contract MidstateTokenSwap {
 
     /// @notice Cancel a bid and take the escrow back. Maker only. Instant while
     ///         the bid is unreserved; blocked during a live reservation; allowed
-    ///         again once the reservation lapses, sweeping the forfeited bond.
+    ///         again once the reservation lapses (the seller's bond is then
+    ///         forfeited to neither side: see forfeitedBonds).
     function cancelBid(bytes32 bidId) external nonReentrant {
         Bid storage b = bids[bidId];
         require(b.amount > 0, "not found");
@@ -362,8 +387,14 @@ contract MidstateTokenSwap {
         require(b.filler == address(0) || block.timestamp > b.fillDeadline, "reserved");
 
         b.settled = true;
+        // A lapsed reservation forfeits the seller's bond — to neither side
+        // (see forfeitedBonds). The maker gets the escrow back.
+        if (b.filler != address(0) && b.fillBond > 0) {
+            forfeitedBonds += b.fillBond;
+            emit BondForfeited(bidId, b.filler, b.fillBond);
+        }
         emit BidCancelled(bidId);
-        _push(b.maker, b.amount + (b.filler != address(0) ? b.fillBond : 0));
+        _push(b.maker, b.amount);
     }
 
     // ─────────────────────────────────────────────────────────────────────────

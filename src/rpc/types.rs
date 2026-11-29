@@ -552,10 +552,27 @@ pub struct BlockTemplateResponse {
     /// BLAKE3 chain) or `"walk"` (Midstate Walk, from WALK_ACTIVATION_HEIGHT).
     #[serde(default)]
     pub pow: String,
+    /// Bonded PoW: the schedule's reward at this height. `block_reward` is
+    /// what the caller's coinbase gets of it (the bonded split, less any
+    /// royalty); the two are equal before the taper.
+    #[serde(default)]
+    pub scheduled_reward: u64,
+    /// Bonded PoW: the legacy royalty this block pays, in outputs the node
+    /// added to the coinbase after the caller's first output.
+    #[serde(default)]
+    pub royalty: u64,
+    /// Bonded PoW: subsidy this block leaves unissued.
+    #[serde(default)]
+    pub unissued: u64,
+    /// Bonded PoW: the bond (coin id) authorizing this block, if bonded. The
+    /// node signs its seal when the solved block is submitted.
+    #[serde(default)]
+    pub mining_bond: Option<String>,
 }
 
 /// Returned as a 409 when the miner's coinbase total doesn't match
-/// `block_reward + mempool_fees`. The client should rebuild its coinbase
+/// `block_reward + mempool_fees` (the producer's share from bonded PoW's
+/// registration height). The client should rebuild its coinbase
 /// for `expected_total` and retry.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct BlockTemplateMismatchError {
@@ -656,8 +673,16 @@ pub struct SupplyResponse {
     pub unit: String,
     /// Highest block these figures include.
     pub height: u64,
-    /// Block rewards of every block from genesis to `height`.
+    /// What blocks from genesis to `height` issued: `scheduled −
+    /// never_issued`. Before bonded PoW's taper the two are equal.
     pub issued: u64,
+    /// The schedule's rewards for those blocks (`cumulative_reward`).
+    #[serde(default)]
+    pub scheduled: u64,
+    /// Subsidy those blocks did not issue under bonded PoW: withheld for
+    /// missing or exceeded quota, and legacy royalties nobody registered for.
+    #[serde(default)]
+    pub never_issued: u64,
     /// The genesis reward, paid to plaintext "addresses" no key can spend.
     pub burned_genesis: u64,
     /// Value destroyed by DataBurn outputs.

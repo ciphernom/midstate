@@ -39,6 +39,22 @@ impl CompactFilter {
                         items.insert(output.address());
                     }
                 }
+                // A wallet watching its bond coin finds the blocks that
+                // register, delegate or mine with it.
+                Transaction::Bond(b) => match b {
+                    crate::core::bonds::BondTx::Register { opening, .. } => {
+                        items.insert(opening.coin_id());
+                        items.insert(opening.address());
+                    }
+                    crate::core::bonds::BondTx::Delegate { bond_id, .. } => {
+                        items.insert(*bond_id);
+                    }
+                    crate::core::bonds::BondTx::Seal { mine, .. } => {
+                        if let Some(m) = mine {
+                            items.insert(m.bond_id);
+                        }
+                    }
+                },
             }
         }
         for cb in &batch.coinbase {

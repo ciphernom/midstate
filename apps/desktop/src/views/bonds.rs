@@ -13,7 +13,7 @@ use crate::app::App;
 use crate::bridge::Action;
 use crate::theme::{self, compact_units, short_hex};
 use eframe::egui::{self, CornerRadius, FontId, Frame, Margin, RichText, Sense, Stroke, TextEdit, Ui};
-use midstate_walletd::api::BondView;
+use midstate_walletd::api::{BondView, BondedPowView, DelegateTarget};
 use midstate_walletd::bond::{midwimble, parse_mining_key};
 use midstate_walletd::co_bond;
 use midstate_walletd::rental;
@@ -53,6 +53,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     }
 
     let now = theme::now_secs();
+    if let Some(pow) = app.bonded_pow.clone() {
+        midstate_panel(app, ui, &ctx, &pow, blocked);
+        ui.add_space(8.0);
+    }
     let bonds = app.bonds.clone();
     for b in &bonds {
         bond_card(app, ui, &ctx, b, blocked, now);
@@ -643,7 +647,230 @@ fn bond_card(app: &mut App, ui: &mut Ui, ctx: &egui::Context, b: &BondView, bloc
         if open {
             details(app, ui, ctx, b);
         }
+        if !b.midstate.status.is_empty() {
+            midstate_section(app, ui, ctx, b, blocked);
+        }
     });
+}
+
+// ── Midstate's bonded proof of work ─────────────────────────────────────
+//
+// Apart from midwimble's registration above: a bond registered with Midstate
+// lets the mining key it is delegated to keep the full subsidy of the blocks
+// it authorizes once the taper starts. This app's node can hold such a key,
+// and its local pool's blocks are then signed with it.
+
+/// The phase the chain is in, and this computer's mining key.
+fn midstate_panel(app: &mut App, ui: &mut Ui, ctx: &egui::Context, p: &BondedPowView, blocked: bool) {
+    theme::panel_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Midstate bonded mining").font(theme::font_medium(14.0)).color(theme::ink()));
+            theme::right_aligned(ui, |ui| {
+                ui.label(RichText::new(format!("block {}", p.height)).size(12.0).color(theme::muted()));
+            });
+        });
+        ui.label(RichText::new(phase_line(p)).size(12.5).color(theme::bright()));
+        if p.height >= p.register_height {
+            theme::hint(
+                ui,
+                &format!(
+                    "A bond needs {} or more to register now. Each {} of it covers one block a window ({} blocks) at full subsidy.",
+                    compact_units(p.min_bond_value),
+                    compact_units(p.quota_price),
+                    p.window
+                ),
+            );
+        }
+        ui.add_space(4.0);
+        let idle = !app.busy;
+        let mut make = None;
+        ui.horizontal_wrapped(|ui| match p.key_status.as_str() {
+            "making" => {
+                ui.spinner();
+                ui.label(RichText::new("Making this computer's mining key: it takes a few minutes.").size(12.5));
+            }
+            "ready" => {
+                ui.label(RichText::new("This computer's mining key").size(12.5).color(theme::muted()));
+                ui.label(theme::mono(short_hex(&p.key_root, 8)).size(12.0));
+                if ui.small_button("Copy").clicked() {
+                    ui.ctx().copy_text(p.key_root.clone());
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "{} of {} signatures left · {} bond{} mine{} with it",
+                        p.key_left,
+                        p.key_total,
+                        p.delegated_here,
+                        if p.delegated_here == 1 { "" } else { "s" },
+                        if p.delegated_here == 1 { "s" } else { "" },
+                    ))
+                    .size(12.0)
+                    .color(theme::muted()),
+                );
+                if p.key_left < midstate_walletd::mining_key::LOW {
+                    make = Some("Make a new key");
+                }
+            }
+            "spent" => {
+                ui.label(RichText::new("The mining key has no signatures left: make a new one, then delegate your bonds to it.").size(12.5));
+                make = Some("Make a new key");
+            }
+            "failed" => {
+                ui.label(RichText::new(format!("The mining key did not load: {}", p.key_note)).size(12.5).color(theme::muted()));
+                make = Some("Make a new key");
+            }
+            _ => {
+                ui.label(
+                    RichText::new("This computer has no mining key yet. Make one, and the blocks your miner finds can carry your bonds.")
+                        .size(12.5),
+                );
+                make = Some("Make a mining key");
+            }
+        });
+        if let Some(label) = make {
+            if ui.add_enabled(idle && !blocked, primary(label)).clicked() {
+                app.busy = true;
+                app.error.clear();
+                app.bond_notice.clear();
+                app.go(ctx, Action::CreateMiningKey);
+            }
+        }
+    });
+}
+
+fn phase_line(p: &BondedPowView) -> String {
+    if p.height < p.register_height {
+        format!(
+            "Bonds register with Midstate from block {} (in about {}). From block {} a block without a bond earns less subsidy.",
+            p.register_height,
+            about(p.register_height - p.height),
+            p.taper_height
+        )
+    } else if p.height < p.taper_height {
+        format!(
+            "Bonds register now. From block {} (in about {}) a block without a bond earns less subsidy, and none from block {}.",
+            p.taper_height,
+            about(p.taper_height - p.height),
+            p.full_height
+        )
+    } else if p.height < p.full_height {
+        format!(
+            "The taper is on: a block without a bond earns {} of {} now, and nothing from block {}.",
+            compact_units(p.unbonded_reward),
+            compact_units(p.scheduled_reward),
+            p.full_height
+        )
+    } else {
+        "A block without a bond earns its fees only. Bonded blocks within their quota keep the full subsidy.".into()
+    }
+}
+
+/// Who a registration or delegation lets mine: this computer's key, a key
+/// the user pastes (a pool's), or nobody.
+fn target_picker(ui: &mut Ui, id: &str, here: bool) -> Option<DelegateTarget> {
+    let pick_id = egui::Id::new(("ms_target", id));
+    let text_id = egui::Id::new(("ms_root", id));
+    let mut pick = ui.data_mut(|d| *d.get_temp_mut_or(pick_id, if here { 0usize } else { 1 }));
+    let mut text = ui.data_mut(|d| d.get_temp_mut_or(text_id, String::new()).clone());
+    if theme::segmented(ui, &["This computer", "Another key", "No miner"], &mut pick) {
+        ui.data_mut(|d| d.insert_temp(pick_id, pick));
+    }
+    match pick {
+        0 if !here => {
+            theme::hint(ui, "Make this computer's mining key first (above).");
+            None
+        }
+        0 => Some(DelegateTarget::ThisNode),
+        1 => {
+            let edit = TextEdit::singleline(&mut text)
+                .hint_text("the mining key's root: 64 hex characters, from your pool or `midstate bond-key new`")
+                .font(FontId::monospace(12.0))
+                .desired_width(f32::INFINITY);
+            if ui.add(edit).changed() {
+                ui.data_mut(|d| d.insert_temp(text_id, text.clone()));
+            }
+            let t = text.trim();
+            (t.len() == 64 && t.chars().all(|c| c.is_ascii_hexdigit())).then(|| DelegateTarget::Root(t.to_lowercase()))
+        }
+        _ => Some(DelegateTarget::Nobody),
+    }
+}
+
+/// A bond's registration with Midstate: where it stands, its royalty, and
+/// the one thing to do next.
+fn midstate_section(app: &mut App, ui: &mut Ui, ctx: &egui::Context, b: &BondView, blocked: bool) {
+    let m = &b.midstate;
+    ui.add_space(4.0);
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Midstate").font(theme::font_medium(12.5)).color(theme::ink()));
+        let badge = match m.status.as_str() {
+            "unregistered" => "not registered",
+            "queued" => "registering",
+            "registered" if m.can_mine => "mining",
+            "registered" => "registered",
+            "ended" => "ended",
+            other => other,
+        };
+        let quiet = matches!(m.status.as_str(), "ended" | "unregistered");
+        theme::badge(ui, badge, if quiet { theme::muted() } else { theme::ink() });
+        if m.legacy {
+            theme::badge(ui, "legacy royalty", theme::ink());
+        }
+    });
+    ui.label(RichText::new(&m.note).size(12.5).color(theme::bright()));
+    if m.legacy && !m.payout.is_empty() {
+        theme::hint(
+            ui,
+            &format!(
+                "Royalties go to {} · {} coin{} there now, {}.",
+                short_hex(&m.payout, 8),
+                m.royalty_coins,
+                if m.royalty_coins == 1 { "" } else { "s" },
+                compact_units(m.royalty_value)
+            ),
+        );
+    }
+    let here = app.bonded_pow.as_ref().is_some_and(|p| p.key_status == "ready");
+    let idle = !app.busy && !blocked;
+    let go = |app: &mut App, a: Action| {
+        app.busy = true;
+        app.error.clear();
+        app.bond_notice.clear();
+        app.go(ctx, a);
+    };
+    if m.can_register {
+        let target = target_picker(ui, &b.id, here);
+        let label = if m.legacy { "Register with Midstate (and its royalty)" } else { "Register with Midstate" };
+        if ui.add_enabled(idle && target.is_some(), primary(label)).clicked() {
+            go(app, Action::MidstateRegister { id: b.id.clone(), target: target.expect("enabled only with a target") });
+        }
+    } else if m.can_delegate {
+        let open_id = egui::Id::new(("ms_delegate", &b.id));
+        let mut open = ui.data_mut(|d| *d.get_temp_mut_or(open_id, false));
+        let mut toggle = false;
+        ui.horizontal(|ui| {
+            if m.status == "registered" && !m.mines_here && here && !open {
+                if ui.add_enabled(idle, primary("Mine with this computer")).clicked() {
+                    go(app, Action::MidstateDelegate { id: b.id.clone(), target: DelegateTarget::ThisNode });
+                }
+            }
+            toggle = ui.small_button(if open { "Cancel" } else { "Change who mines with it" }).clicked();
+        });
+        if toggle {
+            open = !open;
+            ui.data_mut(|d| d.insert_temp(open_id, open));
+        }
+        if open {
+            let target = target_picker(ui, &b.id, here);
+            theme::hint(ui, &format!("A delegation uses one of the owner key's signatures ({} left).", m.owner_left));
+            if ui.add_enabled(idle && target.is_some(), primary("Delegate")).clicked() {
+                ui.data_mut(|d| d.insert_temp(open_id, false));
+                go(app, Action::MidstateDelegate { id: b.id.clone(), target: target.expect("enabled only with a target") });
+            }
+        }
+    }
 }
 
 /// Whose miner the bond is for, as the card's corner says it.

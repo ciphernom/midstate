@@ -224,6 +224,26 @@ impl MergeStatus {
     }
 }
 
+/// The template a miner audits: the job's own, with each bonded-PoW
+/// transaction shown as the `Commit` its fold item already makes it in JSON
+/// (`{"Commit": {"commitment": <fold item>, "spam_nonce": 0}}`). Its fold,
+/// and so its header hash, is the template's, so a miner checks the job
+/// exactly as before, and miners released before bonded PoW (which cannot
+/// read the `Bond` kind) keep working. The pool builds the block from its own
+/// copy, never from this one.
+fn miner_view(batch: &serde_json::Value) -> serde_json::Value {
+    let mut v = batch.clone();
+    if let Some(txs) = v.get_mut("transactions").and_then(|t| t.as_array_mut()) {
+        for tx in txs.iter_mut() {
+            if tx.get("Bond").is_some() {
+                let item = tx["Commit"]["commitment"].clone();
+                *tx = serde_json::json!({ "Commit": { "commitment": item, "spam_nonce": 0 } });
+            }
+        }
+    }
+    v
+}
+
 /// Represents an active mining job broadcast to all connected Stratum clients.
 #[derive(Clone, Debug)]
 struct Job {
@@ -2649,6 +2669,31 @@ pub async fn run_stratum_pool(
                 };
 
                 if let Some(template) = template_data {
+                    // Bonded PoW: the node may add royalty outputs to the
+                    // coinbase (after the first output, before the last), so
+                    // find the commitment in the template it returned.
+                    if let (Some(m), Some((commitment, _))) = (merge_commit.as_mut(), &merge_plan) {
+                        let salts = template["batch_template"]["coinbase"].as_array().map(|cb| {
+                            cb.iter().map(|o| o["salt"].clone()).collect::<Vec<_>>()
+                        });
+                        let want = serde_json::json!(commitment);
+                        let found = salts.as_ref().and_then(|salts| {
+                            salts.iter().position(|salt| {
+                                *salt == want
+                                    || salt.as_array().is_some_and(|bytes| {
+                                        let b: Vec<u8> = bytes.iter().filter_map(|x| x.as_u64().map(|v| v as u8)).collect();
+                                        Some(hex::encode(b)) == want.as_str().map(str::to_string)
+                                    })
+                            })
+                        });
+                        match found {
+                            Some(i) => m.commit_index = i,
+                            None => {
+                                tracing::warn!("the template lost the midwimble commitment; mining midstate alone this job");
+                                merge_commit = None;
+                            }
+                        }
+                    }
                     if let Some(m_hex) = template["mining_midstate"].as_str() {
                         let mut m_hash = [0u8; 32];
                         hex::decode_to_slice(m_hex, &mut m_hash).unwrap();
@@ -2898,7 +2943,7 @@ async fn build_template_payload(
             "network_target":   hex::encode(job.network_target),
             // Informational only — the pool rebuilds the block from its own copy.
             // Sent so the wallet can display the tx count for this template.
-            "batch_template":   job.batch_template,
+            "batch_template":   miner_view(&job.batch_template),
             "height":           job.height,
             // Which proof of work to grind ("blake3-chain" or "walk"); it
             // follows from the height, spelt out for clients.
@@ -4367,7 +4412,7 @@ async fn handle_miner(mut socket: TcpStream, state: Arc<PoolState>) -> anyhow::R
                                     params: vec![
                                         serde_json::json!(job.job_id),
                                         serde_json::json!(hex::encode(job.mining_hash)),
-                                        serde_json::json!(job.batch_template),
+                                        miner_view(&job.batch_template),
                                         serde_json::json!(hex::encode(job.share_target)),
                                         // The block's height: it picks the proof of work.
                                         serde_json::json!(job.height),
@@ -4428,7 +4473,7 @@ async fn handle_miner(mut socket: TcpStream, state: Arc<PoolState>) -> anyhow::R
                     params: vec![
                         serde_json::json!(job.job_id),
                         serde_json::json!(hex::encode(job.mining_hash)),
-                        serde_json::json!(job.batch_template),
+                        miner_view(&job.batch_template),
                         serde_json::json!(hex::encode(job.share_target)),
                         // The block's height: it picks the proof of work.
                         serde_json::json!(job.height),
@@ -5573,6 +5618,34 @@ mod tests {
         assert!(split_with_floor(1_000, &[(miner(1), 0)]).is_none());
         let coins = split_with_floor(1_063_009_584, &[(miner(1), 7)]).unwrap();
         assert!(coins.iter().all(|(a, _)| *a == miner(1)));
+    }
+
+    /// A miner's view of a bonded template folds to the same header, as the
+    /// derived `Commit` decoding of a release before bonded PoW reads it.
+    #[test]
+    fn miners_see_bond_transactions_as_their_fold_items() {
+        use crate::core::bonds::{BondTx, MineAuth};
+        use crate::core::types::Transaction;
+        let seal = Transaction::Bond(BondTx::Seal {
+            mine: Some(MineAuth { bond_id: [1; 32], delegate_seq: 0 }),
+            root: [2; 32],
+            sig: vec![],
+        });
+        let batch = Batch {
+            prev_midstate: [3; 32],
+            prev_header_hash: [4; 32],
+            transactions: vec![Transaction::Commit { commitment: [5; 32], spam_nonce: 9 }, seal],
+            extension: crate::core::types::Extension { nonce: 0, final_hash: [0; 32] },
+            coinbase: vec![],
+            timestamp: 1,
+            target: [0xff; 32],
+            state_root: [6; 32],
+        };
+        let view = miner_view(&serde_json::to_value(&batch).unwrap());
+        assert!(view["transactions"][1].get("Bond").is_none());
+        let seen: Batch = serde_json::from_value(view).unwrap();
+        assert!(matches!(seen.transactions[1], Transaction::Commit { .. }));
+        assert_eq!(seen.header().post_tx_midstate, batch.header().post_tx_midstate);
     }
 
     fn stand_in_job(job_id: u64) -> Job {

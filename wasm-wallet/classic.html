@@ -343,6 +343,8 @@
         .bond-cmd { font-family: monospace; font-size: 10px; color: var(--text-bright); background: var(--bg); border: 1px solid var(--border); padding: 8px; word-break: break-all; user-select: all; }
         .bond-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
         .bond-actions button { width: auto; margin: 0; padding: 6px 12px; font-size: 11px; }
+        .bond-ms { border-top: 1px solid var(--border); margin-top: 6px; padding-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+        .bond-ms input { margin: 0; font-family: monospace; font-size: 11px; }
 
         /* ── Developer terminal ──────────────────────────────────────── */
         .terminal { border: 1px solid var(--border); background: var(--bg); }
@@ -1511,6 +1513,7 @@
             </div>
 
             <h3 style="margin-top: 1.5rem; font-size: 12px; color: #666; text-transform: uppercase;">Your bonds</h3>
+            <div id="bondMsPhase" class="bond-hint"></div>
             <div class="list-container" id="bondList">
                 <div class="list-item" style="text-align: center; color: #555;">No bonds yet.</div>
             </div>
@@ -2028,9 +2031,22 @@ if ('serviceWorker' in navigator) {
             navigator.clipboard.writeText(text).then(() => showToast(`${what} copied`, 'success'), () => showToast('Could not copy', 'error'));
         }
 
+        /** Midstate's bonded mining, in a sentence (worker.js bondsPayload `midstate`). */
+        function bondMsPhase(m) {
+            if (!m) return '';
+            const left = (h) => bondHuman(Math.max(1, h - m.height) * 60);
+            if (m.height < m.registerHeight) return `Midstate bonded mining: bonds register with Midstate from block ${m.registerHeight} (in about ${left(m.registerHeight)}). From block ${m.taperHeight} a block without a bond earns less subsidy.`;
+            if (m.height < m.taperHeight) return `Midstate bonded mining: bonds register now. From block ${m.taperHeight} (in about ${left(m.taperHeight)}) a block without a bond earns less subsidy, and none from block ${m.fullHeight}. A bond needs ${bondFmt(m.minBond)} or more.`;
+            if (m.height < m.fullHeight) return `Midstate bonded mining: the taper is on, and a block without a bond earns ${bondFmt(m.unbonded)} of ${bondFmt(m.scheduled)} now. A bond needs ${bondFmt(m.minBond)} or more.`;
+            return `Midstate bonded mining: a block without a bond earns its fees only. A bond needs ${bondFmt(m.minBond)} or more.`;
+        }
+        /** Mining key roots typed into bond cards, kept across redraws. */
+        const bondMsRoots = new Map();
+
         function bondRender(p) {
             if (p) bondState = p;
             bondFillAmounts();
+            document.getElementById('bondMsPhase').textContent = bondMsPhase(bondState.midstate);
             const list = document.getElementById('bondList');
             list.innerHTML = '';
             if (!bondState.bonds.length) {
@@ -2085,6 +2101,52 @@ if ('serviceWorker' in navigator) {
                 item.appendChild(kv('owner key', b.ownerPk, 'Owner key'));
                 item.appendChild(kv('bond id', b.coinId, 'Bond id'));
                 item.appendChild(kv('salt', b.salt, 'Salt'));
+                const ms = b.midstate;
+                if (ms && ms.status) {
+                    // Midstate's registration, apart from midwimble's.
+                    const box = el('div', 'bond-ms');
+                    const label = { unregistered: 'not registered', queued: 'registering', registered: 'registered', ended: 'ended' }[ms.status] || ms.status;
+                    box.appendChild(kv('midstate', label.toUpperCase() + (ms.legacy ? ' · LEGACY ROYALTY' : '')));
+                    box.appendChild(el('div', 'bond-hint', ms.note)).style.margin = '0';
+                    const r = ms.record;
+                    if (r && r.mining_root) box.appendChild(kv('mines with key', r.mining_root, 'Mining key root'));
+                    if (r && r.payout) {
+                        box.appendChild(kv('royalties to', r.payout, 'Royalty address'));
+                        box.appendChild(el('div', 'bond-hint', `${ms.royaltyCoins || 0} coin(s) there now, ${bondFmt(ms.royaltyValue || 0)}.`)).style.margin = '0';
+                    }
+                    if (ms.canRegister || ms.canDelegate) {
+                        const input = el('input');
+                        input.type = 'text'; input.spellcheck = false; input.autocomplete = 'off';
+                        input.placeholder = "Mining key root (64 hex): your pool's, or your node's from `midstate bond-key new`";
+                        input.value = bondMsRoots.get(b.coinId) || '';
+                        input.oninput = () => bondMsRoots.set(b.coinId, input.value);
+                        box.appendChild(input);
+                        const row = el('div', 'bond-actions');
+                        const send = (type, root) => {
+                            bondSay(type === 'BOND_MS_REGISTER' ? 'Registering with Midstate…' : 'Delegating…');
+                            worker.postMessage({ type, payload: { id: b.coinId, root } });
+                        };
+                        if (ms.canRegister) {
+                            row.appendChild(btn(ms.legacy ? 'Register with Midstate (and its royalty)' : 'Register with Midstate', () => {
+                                const root = input.value.trim();
+                                if (!root && !confirm('Register with no miner? The bond does not mine until you delegate it.')) return;
+                                send('BOND_MS_REGISTER', root);
+                            }, true));
+                        } else {
+                            row.appendChild(btn('Delegate', () => {
+                                const root = input.value.trim();
+                                if (!root) { showToast('Paste the mining key root to delegate to.', 'error'); return; }
+                                send('BOND_MS_DELEGATE', root);
+                            }, true));
+                            if (r && r.mining_root) row.appendChild(btn('Stop mining', () => {
+                                if (confirm('Delegate this bond to nobody? It stops mining from the block after the delegation lands.')) send('BOND_MS_DELEGATE', '');
+                            }));
+                        }
+                        box.appendChild(row);
+                        box.appendChild(el('div', 'bond-hint', `Each registration or delegation uses one of the owner key's signatures: ${ms.left} left, and the last is kept for the unbond.`)).style.margin = '0';
+                    }
+                    item.appendChild(box);
+                }
                 if ((b.status === 'locking' || b.status === 'locked') && canCount) {
                     item.appendChild(el('div', 'bond-hint',
                         'Register it with midwimble: run this once the lock confirms, and again a day later to finish. For a co-bond, use the file `midwimble bond new --mining-pubkey` made, then give that file to the pool.')).style.margin = '6px 0 4px 0';
@@ -3986,6 +4048,25 @@ if ('serviceWorker' in navigator) {
                         result = { ok: r.ok, body: r.ok ? null : await r.text() };
                     }
                     
+                } else if (method === 'getBondParams') {
+                    // Bonded proof of work (rpc/bonds.rs): the light protocol has no
+                    // requests for it, so HTTPS always.
+                    const r = await gatewayFetch(`${url}/bond_params`, { cache: 'no-store' }, { priority: true });
+                    if (!r.ok) throw new Error(`The node could not answer about bonds (HTTP ${r.status})`);
+                    result = await r.json();
+
+                } else if (method === 'getBond' || method === 'getLegacyBond') {
+                    // A 404 is an answer: not registered, or not on the legacy list.
+                    const path = method === 'getBond' ? 'bond' : 'legacy_bond';
+                    const r = await gatewayFetch(`${url}/${path}/${encodeURIComponent(params.id)}`, { cache: 'no-store' }, { priority: true });
+                    if (r.status === 404) result = null;
+                    else if (!r.ok) throw new Error(`The node could not answer about the bond (HTTP ${r.status})`);
+                    else result = await r.json();
+
+                } else if (method === 'submitBondOp') {
+                    const r = await gatewayFetch(`${url}/bond/submit`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(params.op), cache: 'no-store' }, { priority: true });
+                    result = { ok: r.ok, body: r.ok ? null : await r.text() };
+
                 } else if (method === 'getChat') {
                     const r = await gatewayFetch(`${url}/api/chat`, { cache: 'no-store' });
                     result = r.ok ? await r.json() : { messages: [], dictionary: [] };
@@ -7191,6 +7272,19 @@ document.getElementById('btnExport').onclick = () => {
         // hashlock H; the maker's watcher claims it (revealing the preimage); the taker
         // then spends the covenant coin (DEX_FILL_LIMIT) to receive the MDS.
         window.dexFillLimitL1 = async function(o) {
+            // RETIRED (audit): the order's covenant pays whoever shows its secret, and the
+            // maker holds that secret from the start. A maker could take back the MDS and
+            // still claim this ETH, and once an honest maker claims, anyone watching Base
+            // could beat this wallet to the coin. Updated makers no longer claim L1 fills
+            // at all. Fill over L2 instead (the submarine route), where the MDS comes as
+            // an HTLC only this wallet can claim.
+            // Said once per sweep, not once per order (a market fill tries several).
+            if (Date.now() - (window._dexL1RetiredToldAt || 0) > 10000) {
+                window._dexL1RetiredToldAt = Date.now();
+                showToast("On-chain fills of sell orders are no longer offered: they cannot be made safe. " +
+                    "Switch the route to L2 to fill this order.", "error");
+            }
+            throw new Error("L1 limit-order fills are retired");
             const cov = o.covenant || {};
             if (!cov.coinId || !cov.secretHash) return showToast("Order is missing escrow details.", "error");
             if (!evmSigner) return showToast("Connect MetaMask first", "error");
@@ -8258,31 +8352,23 @@ document.getElementById('btnExport').onclick = () => {
                     const evs = await c.queryFilter(c.filters.Locked(null, swap.makerEvmAddr), from);
                     for (const ev of evs) {
                         const h = String(ev.args.hashlock).toLowerCase().replace(/^0x/, '');
-                        // ── Path A: L1 fill under OUR hash → claim it (reveals the preimage). ──
+                        // ── Path A: L1 fill under OUR hash — no longer claimed. ──
+                        // Claiming publishes the preimage, and the covenant's claim branch asks
+                        // for nothing else: no signature, no fixed payee. From that moment anyone
+                        // watching Base could take the MDS before the taker. So the ETH is left to
+                        // refund to the taker (as the desktop wallet already does), and the order
+                        // stays open for L2 fills (Path B).
                         if (h === swap.secretHash.toLowerCase()) {
-                            // The preimage lives in the worker's ENCRYPTED wallet state — fetch it
-                            // now, use it once, and tell the worker when the claim has confirmed.
-                            // (swap.secret is the pre-migration legacy fallback only.)
-                            const coinId = swap.covenant && swap.covenant.coinId;
-                            const secret = (coinId ? await dexGetSecret(coinId) : null) || swap.secret || null;
-                            if (!secret) {
-                                // Worker busy/locked this tick — keep the watcher alive and retry.
-                                console.warn('[dex] preimage unavailable for', offerId, '— retrying');
-                                setTimeout(tick, 15000);
-                                return;
+                            const sid = String(ev.args.swapId);
+                            swap.l1Ignored = swap.l1Ignored || [];
+                            if (!swap.l1Ignored.includes(sid)) {
+                                swap.l1Ignored.push(sid);
+                                saveSwaps();
+                                showToast("Someone locked ETH on Base toward your sell order. On-chain fills of sell orders " +
+                                    "can no longer be completed safely, so it is not claimed: their ETH refunds to them. " +
+                                    "Your order stays open for L2 fills; reclaim it when it expires.", "info");
                             }
-                            _dexWatchers.delete(key);
-                            showActivity("A taker locked ETH — claiming it (reveals the preimage)…");
-                            const cw = dexWriteContract();
-                            const tx = await cw.claim(ev.args.swapId, "0x" + secret);
-                            await tx.wait();
-                            hideActivity();
-                            // Claim CONFIRMED: the preimage is public on Base — the encrypted
-                            // record has served its purpose, let the worker purge it.
-                            if (coinId) worker.postMessage({ type: 'DEX_SECRET_CONSUMED', payload: { coinId } });
-                            swap.status = 'completed'; saveSwaps(); renderDexSwaps();
-                            showToast("Order filled: ETH claimed; the taker can now take your MDS.", "success");
-                            return;
+                            continue;
                         }
                         // ── Path B: lock under a REGISTERED submarine hash → route MDS over L2. ──
                         // Do NOT claim this ETH — we don't know its preimage. The taker reveals it

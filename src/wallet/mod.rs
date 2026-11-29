@@ -3,6 +3,7 @@ pub mod crypto;
 pub mod hd;
 pub mod defrag;
 pub mod plan;
+pub mod bonds;
 
 use crate::core::{hash_concat, compute_commitment, compute_coin_id, compute_address, decompose_value, wots, OutputData, InputReveal, Predicate, Witness};
 use crate::core::mss::{self, MssKeypair};
@@ -28,6 +29,12 @@ pub struct WalletKey {
     pub owner_pk: [u8; 32],
     pub address: [u8; 32],
     pub label: Option<String>,
+    /// The one commitment this one-time key has signed, once it has
+    /// ([`Wallet::auto_sign`], for a key used inside a script). It may sign
+    /// that commitment again — the signature is the same — and nothing else,
+    /// and a coin that later lands at its address is marked signed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed: Option<[u8; 32]>,
 }
 
 /// Immutable metadata for a Pruning License (State Thread).
@@ -391,10 +398,17 @@ impl Wallet {
         }
         let _lock = self.acquire_lock()?;
 
-        if let Some(ref master) = self.data.master_seed {
-            let idx = self.data.next_wots_index;
-            self.data.next_wots_index += 1;
-            let seed = hd::derive_wots_seed(master, idx);
+        if let Some(master) = self.data.master_seed {
+            // An index whose key already signed (as a watch key used inside a
+            // script) is spent: handing it out again would sign twice.
+            let seed = loop {
+                let idx = self.data.next_wots_index;
+                self.data.next_wots_index += 1;
+                let seed = hd::derive_wots_seed(&master, idx);
+                if !self.key_has_signed(&seed) {
+                    break seed;
+                }
+            };
             // After a restore settles its counters (walletd `restore::settle_counters`)
             // this index can already be a derived watch key in the receive list.
             // It is being handed out now, so it must stop looking unused there.
@@ -417,10 +431,15 @@ impl Wallet {
         let Some(master) = self.data.master_seed else {
             return Ok((0..n).map(|_| rand::random()).collect());
         };
-        let start = self.data.next_wots_index;
-        self.data.next_wots_index += n as u64;
-        let seeds: Vec<[u8; 32]> =
-            (start..start + n as u64).map(|i| hd::derive_wots_seed(&master, i)).collect();
+        let mut seeds: Vec<[u8; 32]> = Vec::with_capacity(n);
+        while seeds.len() < n {
+            let seed = hd::derive_wots_seed(&master, self.data.next_wots_index);
+            self.data.next_wots_index += 1;
+            // As in `allocate_next_wots_seed`: never hand out a signed key.
+            if !self.key_has_signed(&seed) {
+                seeds.push(seed);
+            }
+        }
         self.data.keys.retain(|k| !seeds.contains(&k.seed));
         self.save()?;
         Ok(seeds)
@@ -487,7 +506,9 @@ pub fn import_scanned(
             salt,
             coin_id,
             label: key.label,
-            wots_signed: false,
+            // A key that already signed (inside a script) cannot sign for
+            // this coin without signing a second message.
+            wots_signed: key.signed.is_some(),
             commitment,
         });
         return Ok(Some(coin_id));
@@ -618,7 +639,7 @@ pub fn import_scanned(
         let seed = self.allocate_next_wots_seed()?;
         let owner_pk = wots::keygen(&seed);
         let address = compute_address(&owner_pk);
-        self.data.keys.push(WalletKey { seed, owner_pk, address, label });
+        self.data.keys.push(WalletKey { seed, owner_pk, address, label, signed: None });
         self.save()?;
         Ok(address)
     }
@@ -634,6 +655,7 @@ pub fn import_scanned(
                 owner_pk,
                 address,
                 label: label.clone(),
+                signed: None,
             });
             addrs.push(address);
         }
@@ -831,9 +853,10 @@ pub fn import_scanned(
         if self.data.coins.iter().any(|c| c.coin_id == coin_id) {
             bail!("coin already in wallet");
         }
+        let wots_signed = self.data.keys.iter().any(|k| k.address == address && k.signed.is_some());
         self.data.coins.push(WalletCoin {
             seed, owner_pk, address, value, salt, coin_id, label,
-            wots_signed: false, commitment: None,
+            wots_signed, commitment: None,
         });
         // Remove matching key from unused keys if present
         self.data.keys.retain(|k| k.address != address);
@@ -979,6 +1002,11 @@ pub fn import_scanned(
 
     // ── Transaction building ────────────────────────────────────────────────
 
+    /// Whether the unused key with this seed has already signed.
+    fn key_has_signed(&self, seed: &[u8; 32]) -> bool {
+        self.data.keys.iter().any(|k| k.seed == *seed && k.signed.is_some())
+    }
+
     /// Auto-Solver: Automatically generates a WOTS or MSS signature for a given 
     /// public key if the wallet holds the corresponding private seed.
     pub fn auto_sign(&mut self, owner_pk: &[u8; 32], commitment: &[u8; 32]) -> Result<Vec<u8>> {
@@ -991,9 +1019,24 @@ pub fn import_scanned(
             return Ok(sig.to_bytes());
         }
         
-        // 2. Check unused WOTS Keys
-        if let Some(key) = self.data.keys.iter().find(|k| k.owner_pk == *owner_pk) {
-            let sig = crate::core::wots::sign(&key.seed, commitment);
+        // 2. Check unused WOTS Keys (no coin of their own: typically a key
+        //    inside a script). One-time, like branch 3: record what it signs
+        //    and save BEFORE the signature leaves, so neither a second call
+        //    nor a crash can make it sign a different message.
+        if let Some(pos) = self.data.keys.iter().position(|k| k.owner_pk == *owner_pk) {
+            if let Some(prev) = self.data.keys[pos].signed {
+                if prev != *commitment {
+                    anyhow::bail!(
+                        "WOTS key {} has already signed another transaction — refusing to sign again. \
+                         Use an MSS key for multiple signatures.",
+                        hex::encode(owner_pk)
+                    );
+                }
+            } else {
+                self.data.keys[pos].signed = Some(*commitment);
+                self.save()?;
+            }
+            let sig = crate::core::wots::sign(&self.data.keys[pos].seed, commitment);
             return Ok(crate::core::wots::sig_to_bytes(&sig));
         }
 
@@ -1942,6 +1985,7 @@ pub fn import_scanned(
                 owner_pk,
                 address,
                 label: None,
+                signed: None,
             });
         }
         self.data.next_wots_index = start + count;
@@ -2043,8 +2087,12 @@ pub fn coinbase_salt(mining_seed: &[u8; 32], height: u64, index: u64) -> [u8; 32
 /// and renamed over it, the file is always the old one or the new one.
 ///
 /// Windows refuses the rename while another program holds the file open
-/// without sharing it (a backup or scanning tool, briefly); the bytes are
-/// then written in place, as before.
+/// without sharing it (a backup or scanning tool, briefly), so the rename is
+/// retried for most of a second. If it still fails the bytes are written in
+/// place, which truncates first: the old file is copied beside it as
+/// `<name>.bak` until the new one is on disk, so a crash part-way leaves a
+/// whole copy rather than a cut-short wallet. The copy is removed after: a
+/// stale wallet left lying around holds old signing counters.
 fn write_replacing(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write as _;
     let mut tmp = path.as_os_str().to_owned();
@@ -2055,12 +2103,34 @@ fn write_replacing(path: &Path, bytes: &[u8]) -> Result<()> {
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
-        std::fs::rename(&tmp, path)
+        let mut renamed = std::fs::rename(&tmp, path);
+        for wait_ms in [50u64, 200, 500] {
+            if renamed.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+            renamed = std::fs::rename(&tmp, path);
+        }
+        renamed
     })();
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
         tracing::debug!("wallet saved in place ({e})");
-        std::fs::write(path, bytes)?;
+        let mut bak = path.as_os_str().to_owned();
+        bak.push(".bak");
+        let bak = PathBuf::from(bak);
+        let kept = path.exists();
+        if kept {
+            std::fs::copy(path, &bak)?;
+            std::fs::File::open(&bak)?.sync_all()?;
+        }
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        if kept {
+            let _ = std::fs::remove_file(&bak);
+        }
     }
     Ok(())
 }
@@ -2089,6 +2159,33 @@ mod tests {
 
         let w2 = Wallet::open(&path, b"pass").unwrap();
         assert_eq!(w2.keys().len(), 1);
+    }
+
+    /// Audit C1 (first report): a one-time key with no coin of its own (one
+    /// used inside a script) signs one message, remembers it across a
+    /// reopen, and refuses any other. A coin later sent to it is born signed.
+    #[test]
+    fn auto_sign_uses_an_unused_one_time_key_once() {
+        let file = NamedTempFile::new().unwrap();
+        let path = file.path().to_path_buf();
+        std::fs::remove_file(&path).unwrap();
+        let mut w = Wallet::create(&path, b"pass").unwrap();
+        let addr = w.generate_key(None).unwrap();
+        let pk = w.keys()[0].owner_pk;
+        let (first, second) = (crate::core::types::hash(b"first commitment"), crate::core::types::hash(b"second commitment"));
+
+        let sig = w.auto_sign(&pk, &first).unwrap();
+        assert_eq!(w.auto_sign(&pk, &first).unwrap(), sig, "the same message again is the same signature");
+        let err = w.auto_sign(&pk, &second).unwrap_err().to_string();
+        assert!(err.contains("already signed"), "{err}");
+
+        let mut w = Wallet::open(&path, b"pass").unwrap();
+        assert!(w.auto_sign(&pk, &second).is_err(), "remembered across a reopen");
+
+        let salt = crate::core::types::hash(b"late coin");
+        w.import_scanned(addr, 8, salt, None).unwrap().expect("ours");
+        let coin = w.data.coins.iter().find(|c| c.address == addr).unwrap();
+        assert!(coin.wots_signed, "a coin at a key that signed cannot be signed for");
     }
 
     #[test]

@@ -1018,6 +1018,7 @@ mod tests {
             chain_mmr: crate::core::mmr::MerkleMountainRange::new(),
             burned_wots: crate::core::mmr::UtxoAccumulator::new(),
             coinbase_window: Default::default(),
+            bonds: Default::default(),
         };
 
         // Create 3 coins in the UTXO set
@@ -1052,7 +1053,7 @@ mod tests {
             crate::core::transaction::MIN_COMMIT_POW_BITS,
             0,
             [0u8; 32],
-        );
+        ).expect("a nonce at test difficulty");
 
         // Apply Commit
         let commit_tx = Transaction::Commit {

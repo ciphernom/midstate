@@ -339,7 +339,7 @@ impl PartialSecretKey {
             }
         };
 
-        let spam_nonce = crate::core::transaction::mine_pow(&commitment, required_pow, current_height, header_hash);
+        let spam_nonce = crate::core::transaction::mine_pow(&commitment, required_pow, current_height, header_hash)?;
         let commit_tx = crate::core::types::Transaction::Commit {
             commitment,
             spam_nonce,

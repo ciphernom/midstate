@@ -41,6 +41,8 @@ mod names_glue;
 mod ident_glue;
 #[path = "service_burns.rs"]
 mod burns_glue;
+#[path = "service_bonded.rs"]
+mod bonded_glue;
 
 const TICK: Duration = Duration::from_secs(2);
 
@@ -237,6 +239,11 @@ enum Cmd {
     MwbRescan { from: u64, resp: oneshot::Sender<Result<()>> },
     RegisterBond { id: String, resp: oneshot::Sender<Result<String>> },
     BondRules(oneshot::Sender<BondRulesView>),
+    /// Bonded proof of work on Midstate (`service_bonded`).
+    BondedPow(oneshot::Sender<Result<BondedPowView>>),
+    CreateMiningKey(oneshot::Sender<Result<()>>),
+    MidstateRegister { id: String, target: DelegateTarget, resp: oneshot::Sender<Result<String>> },
+    MidstateDelegate { id: String, target: DelegateTarget, resp: oneshot::Sender<Result<String>> },
     CoBondFile { id: String, resp: oneshot::Sender<Result<String>> },
     Rentals(oneshot::Sender<Result<RentalsView>>),
     PostOffer { days: u64, rent: u64, resp: oneshot::Sender<Result<String>> },
@@ -795,6 +802,25 @@ impl WalletdHandle {
     pub async fn bond_rules(&self) -> Result<BondRulesView> {
         Ok(ask!(self, BondRules))
     }
+    /// Midstate's bonded proof of work on this app's node, and the node's
+    /// mining key.
+    pub async fn bonded_pow(&self) -> Result<BondedPowView> {
+        ask!(self, BondedPow)
+    }
+    /// Make a mining key for this app's node, in the background (minutes),
+    /// and have the node sign bonded blocks with it.
+    pub async fn create_mining_key(&self) -> Result<()> {
+        ask!(self, CreateMiningKey)
+    }
+    /// Register bond `id` with Midstate's bonded proof of work, delegated to
+    /// `target`. Returns what happened, in words.
+    pub async fn midstate_register(&self, id: String, target: DelegateTarget) -> Result<String> {
+        ask!(self, MidstateRegister { id: id, target: target })
+    }
+    /// Change who mines with registered bond `id`, from the next block.
+    pub async fn midstate_delegate(&self, id: String, target: DelegateTarget) -> Result<String> {
+        ask!(self, MidstateDelegate { id: id, target: target })
+    }
     /// A registered bond as a co-bond file (no secret), for a pool operator.
     pub async fn co_bond_file(&self, id: String) -> Result<String> {
         ask!(self, CoBondFile { id: id })
@@ -934,6 +960,7 @@ pub fn spawn(
         mwb: MwbLive::default(),
         eth: Default::default(),
         mwb_last_mds_tip: 0,
+        key_job: Default::default(),
     };
     tokio::spawn(svc.run(rx));
     handle
@@ -950,7 +977,7 @@ pub fn spawn(
 /// every commitment the chain holds, only made the wait longer.
 async fn solve_commit_pow(node: &NodeHandle, commitment: [u8; 32]) -> Result<u64> {
     let state = node.get_state().await;
-    let required = midstate::mempool::Mempool::calculate_required_pow(node.pending_commits().await);
+    let required = node.required_commit_pow();
     let (height, header_hash) = (state.height, state.header_hash);
     let threads = midstate::core::transaction::commit_pow_threads();
     let started = Instant::now();
@@ -1047,6 +1074,8 @@ struct Service {
     /// MDS <-> ETH trading: the journal (mirrored in wallet.dat while
     /// unlocked), the heard book, and what has been read off Base.
     eth: eth_glue::EthLive,
+    /// The node's mining key being made, or why that failed.
+    key_job: std::sync::Arc<std::sync::Mutex<bonded_glue::KeyJob>>,
 }
 
 impl Service {
@@ -1602,6 +1631,18 @@ impl Service {
             }
             Cmd::BondRules(resp) => {
                 let _ = resp.send(self.bond_rules());
+            }
+            Cmd::BondedPow(resp) => {
+                let _ = resp.send(self.bonded_pow_view().await);
+            }
+            Cmd::CreateMiningKey(resp) => {
+                let _ = resp.send(self.create_mining_key());
+            }
+            Cmd::MidstateRegister { id, target, resp } => {
+                let _ = resp.send(self.midstate_register(&id, target).await);
+            }
+            Cmd::MidstateDelegate { id, target, resp } => {
+                let _ = resp.send(self.midstate_delegate(&id, target).await);
             }
             Cmd::Rentals(resp) => {
                 let _ = resp.send(self.rentals_view().await);
@@ -2372,6 +2413,7 @@ impl Service {
             bail!("wallet is locked");
         }
         self.refresh_bonds_live().await;
+        let mut midstate = self.midstate_views().await;
         let state = self.node.get_state().await;
         let now = now_secs();
         let rpc = self.midstate_rpc_addr();
@@ -2483,6 +2525,7 @@ impl Service {
                     } else {
                         String::new()
                     },
+                    midstate: midstate.remove(&id).unwrap_or_default(),
                 }
             })
             .collect())
@@ -2899,8 +2942,19 @@ impl Service {
             let chain_max = self.node.storage.query_mss_leaf_index(&master_pk).unwrap_or(0);
             let mempool_max = midstate::node::scan_txs_for_mss_index(&mempool_txs, &master_pk);
             let seen = chain_max.max(mempool_max);
+            // Both sources bound leaf indices by the auth path now, so a value
+            // past capacity means something is wrong. Adopting it, even
+            // clamped, leaves the key nothing to sign with: refuse to sign.
+            let capacity = 1u64.checked_shl(w.data.mss_keys[i].height).unwrap_or(u64::MAX);
+            if seen > capacity {
+                bail!(
+                    "the network index reports leaf {seen} for MSS key {}, which has only {capacity} \
+                     leaves; refusing to sign",
+                    hex::encode(master_pk)
+                );
+            }
             if seen > local {
-                let new_leaf = seen + MSS_SAFETY_MARGIN;
+                let new_leaf = seen.saturating_add(MSS_SAFETY_MARGIN).min(capacity);
                 tracing::warn!(
                     "MSS key {}: stale local index (network {seen}, local {local}) — fast-forwarding to {new_leaf}",
                     hex::encode(master_pk)

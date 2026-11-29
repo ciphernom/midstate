@@ -34,6 +34,12 @@ const MSS_LEAF_INDEX_TABLE: TableDefinition<&[u8; 32], u64> =
 /// The on-disk equivalent of Bitcoin's peers.dat.
 const PEERS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("peers");
 
+/// Bonded PoW: the node's queued bond operations, single key "ops" ->
+/// bincode `Vec<BondTx>`, so a registration or delegation that has not been
+/// mined yet survives a restart (each owner signature spends a one-time
+/// leaf, and its owner should not have to sign again).
+const BOND_POOL_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("bond_pool");
+
 /// Block storage tables
 pub const BATCHES_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("batches");
 pub const HEADERS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("headers");
@@ -117,6 +123,29 @@ fn deserialize_state(bytes: &[u8]) -> Result<(State, bool)> {
         Err(strict_err) => {
             before_window = true;
 
+            // V5 -> V6: the layout before bonded PoW. MUST match it exactly
+            // (everything up to coinbase_window, nothing after). It has a
+            // window, so it is not `before_window`.
+            #[derive(serde::Deserialize)]
+            struct StateV5 {
+                midstate: [u8; 32],
+                coins: crate::core::mmr::UtxoAccumulator,
+                commitments: crate::core::mmr::UtxoAccumulator,
+                depth: u128,
+                target: [u8; 32],
+                height: u64,
+                timestamp: u64,
+                #[serde(default)]
+                commitment_heights: im::HashMap<[u8; 32], u64>,
+                #[serde(default)]
+                chain_mmr: crate::core::mmr::MerkleMountainRange,
+                header_hash: [u8; 32],
+                #[serde(default)]
+                burned_wots: crate::core::mmr::UtxoAccumulator,
+                #[serde(default)]
+                coinbase_window: crate::core::types::CoinbaseWindow,
+            }
+
             // V4 -> V5: the layout before the coinbase maturity window. MUST
             // match it exactly (everything up to burned_wots, nothing after).
             #[derive(serde::Deserialize)]
@@ -155,7 +184,35 @@ fn deserialize_state(bytes: &[u8]) -> Result<(State, bool)> {
                 header_hash: [u8; 32],
             }
 
-            if let Ok(v4) = strict.deserialize::<StateV4>(bytes) {
+            if let Ok(v5) = strict.deserialize::<StateV5>(bytes) {
+                before_window = false;
+                if v5.height > crate::core::bonded_pow::REGISTER_HEIGHT {
+                    // Only a node that kept the old rules past the fork saves
+                    // this: its chain has no bonds, and sync replaces it.
+                    tracing::warn!(
+                        "state at height {} was saved by a release without bonded PoW, past its activation at {}; \
+                         it loads with no bonds and the node will reorganize onto the bonded chain",
+                        v5.height,
+                        crate::core::bonded_pow::REGISTER_HEIGHT
+                    );
+                }
+                State {
+                    midstate: v5.midstate,
+                    coins: v5.coins,
+                    commitments: v5.commitments,
+                    depth: v5.depth,
+                    target: v5.target,
+                    height: v5.height,
+                    timestamp: v5.timestamp,
+                    commitment_heights: v5.commitment_heights,
+                    expirations: im::OrdMap::new(),
+                    chain_mmr: v5.chain_mmr,
+                    header_hash: v5.header_hash,
+                    burned_wots: v5.burned_wots,
+                    coinbase_window: v5.coinbase_window,
+                    bonds: Default::default(),
+                }
+            } else if let Ok(v4) = strict.deserialize::<StateV4>(bytes) {
                 State {
                     midstate: v4.midstate,
                     coins: v4.coins,
@@ -170,6 +227,7 @@ fn deserialize_state(bytes: &[u8]) -> Result<(State, bool)> {
                     header_hash: v4.header_hash,
                     burned_wots: v4.burned_wots,
                     coinbase_window: Default::default(),
+                    bonds: Default::default(),
                 }
             } else {
             match strict.deserialize::<StateV3>(bytes) {
@@ -187,6 +245,7 @@ fn deserialize_state(bytes: &[u8]) -> Result<(State, bool)> {
                     header_hash: v3.header_hash,
                     burned_wots: crate::core::mmr::UtxoAccumulator::new(), // Add the empty V4 SMT
                     coinbase_window: Default::default(),
+                    bonds: Default::default(),
                 },
                 Err(_) => match legacy::deserialize_legacy_state(bytes) {
                     Ok(migrated) => {
@@ -224,6 +283,9 @@ fn deserialize_state(bytes: &[u8]) -> Result<(State, bool)> {
         list.sort_unstable();
     }
     state.expirations = staging.into_iter().collect();
+
+    // The bond quota counts and pruning queue are derived, not saved.
+    state.bonds.rebuild_derived();
 
     Ok((state, before_window))
 }
@@ -339,6 +401,7 @@ mod legacy {
             chain_mmr,
             header_hash: legacy.header_hash,
             coinbase_window: Default::default(),
+            bonds: Default::default(),
         })
     }
 }
@@ -865,6 +928,33 @@ pub fn get_archived_signature(&self, wots_pk: &[u8; 32]) -> Result<Option<Vec<u8
         }
     }
 
+    /// Persist the bond operation pool (see [`BOND_POOL_TABLE`]).
+    pub fn save_bond_pool(&self, ops: &[crate::core::bonds::BondTx]) -> Result<()> {
+        let bytes = bincode::serialize(ops)?;
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(BOND_POOL_TABLE)?;
+            table.insert("ops", bytes.as_slice())?;
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
+    /// The persisted bond operations, oldest first. Empty on first run, or
+    /// if the blob is unreadable: the pool is a convenience and must never
+    /// prevent startup. The caller checks each again against the tip.
+    pub fn load_bond_pool(&self) -> Result<Vec<crate::core::bonds::BondTx>> {
+        let read_txn = self.db.begin_read()?;
+        let table = match read_txn.open_table(BOND_POOL_TABLE) {
+            Ok(t) => t,
+            Err(_) => return Ok(Vec::new()),
+        };
+        match table.get("ops")? {
+            Some(bytes) => Ok(bincode::deserialize(bytes.value()).unwrap_or_default()),
+            None => Ok(Vec::new()),
+        }
+    }
+
     pub fn save_batch(&self, height: u64, batch: &crate::core::Batch) -> Result<()> {
         self.batches.save(height, batch)
     }
@@ -1169,6 +1259,30 @@ pub fn get_archived_signature(&self, wots_pk: &[u8; 32]) -> Result<Option<Vec<u8
                             }
                         }
                     }
+                    // Bonded PoW: an owner's registration or delegation, or a
+                    // seal's mining signature, uses one MSS leaf. Counted like
+                    // any other, so a wallet's next spend with the key (the
+                    // desktop wallet's unbond, say) takes the leaf after it.
+                    crate::core::Transaction::Bond(b) => {
+                        use crate::core::bonds::BondTx;
+                        let sig = match b {
+                            BondTx::Register { owner_sig, .. } | BondTx::Delegate { owner_sig, .. } => owner_sig,
+                            BondTx::Seal { sig, .. } => sig,
+                        };
+                        if let Ok(mss_sig) = crate::core::mss::MssSignature::from_bytes(sig) {
+                            let item = crate::core::bonds::commit_hash(b);
+                            spent_table.insert(&mss_sig.wots_pk, &item)?;
+                            let wots_sig_bytes = crate::core::wots::sig_to_bytes(&mss_sig.wots_sig);
+                            sig_archive_table.insert(&mss_sig.wots_pk, wots_sig_bytes.as_slice())?;
+                            let capacity = 1u64.checked_shl(mss_sig.auth_path.len() as u32).unwrap_or(u64::MAX);
+                            if mss_sig.leaf_index < capacity {
+                                let master_pk = crate::core::mss::recover_master_pk(&mss_sig);
+                                let next = mss_sig.leaf_index.saturating_add(1);
+                                let current = mss_idx_table.get(&master_pk)?.map(|v: redb::AccessGuard<'_, u64>| v.value()).unwrap_or(0);
+                                if next > current { mss_idx_table.insert(&master_pk, next)?; }
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1462,7 +1576,8 @@ mod burn_tests {
 
         let mut v4 = bincode::serialize(&state).unwrap();
         let window = bincode::serialized_size(&state.coinbase_window).unwrap() as usize;
-        v4.truncate(v4.len() - window);
+        let bonds = bincode::serialized_size(&state.bonds).unwrap() as usize;
+        v4.truncate(v4.len() - window - bonds);
         let (old, before_window) = deserialize_state(&v4).unwrap();
         assert!(before_window && old.coinbase_window.is_empty(), "the V4 layout loads without a window");
         {
@@ -1479,6 +1594,70 @@ mod burn_tests {
         std::fs::write(snapshots.join(format!("state_{tip}.bin")), &v4).unwrap();
         let snap = st.load_state_snapshot(tip).unwrap().unwrap();
         assert_eq!(snap.coinbase_window, state.coinbase_window, "a snapshot is refilled too");
+    }
+
+    /// A state saved before bonded PoW (the V5 layout: everything up to the
+    /// coinbase window) loads with its window and no bonds; a state with
+    /// bonds round-trips with its derived counts rebuilt.
+    #[test]
+    fn states_from_before_bonded_pow_load_without_bonds() {
+        let mut state = State::genesis().0;
+        state.coinbase_window.record(0, &[[7; 32]]);
+        let v5 = bincode::serialize(&state).unwrap();
+        let bonds = bincode::serialized_size(&state.bonds).unwrap() as usize;
+        let v5 = &v5[..v5.len() - bonds];
+        let (old, before_window) = deserialize_state(v5).unwrap();
+        assert!(!before_window, "the V5 layout has its window");
+        assert_eq!(old.coinbase_window, state.coinbase_window);
+        assert_eq!(old.bonds, Default::default());
+
+        let id = [9; 32];
+        state.bonds.records.insert(id, crate::core::bonds::BondRecord {
+            value: 1 << 40,
+            owner: [1; 32],
+            eligible_from: 0,
+            eligible_until: 1_000_000,
+            mining_root: Some([2; 32]),
+            delegate_until: 1_000_000,
+            delegate_seq: 3,
+            payout: None,
+        });
+        state.bonds.rebuild_derived();
+        state.bonds.end_block(5, Some(id), 11);
+        let (back, before_window) = deserialize_state(&bincode::serialize(&state).unwrap()).unwrap();
+        assert!(!before_window);
+        assert_eq!(back.bonds, state.bonds);
+        assert_eq!(back.bonds.count(&id), 1, "counts are rebuilt");
+        assert_eq!(back.bonds.root(), state.bonds.root());
+    }
+
+    /// A bond registration's owner signature and a seal's mining signature
+    /// advance `MSS_LEAF_INDEX_TABLE`, so `/mss_state` sends the owner's
+    /// next signature (the unbond) to the leaf after them.
+    #[test]
+    fn bond_signatures_advance_the_leaf_index() {
+        use crate::core::bonds::{register_digest, BondOpening, BondTx, MineAuth};
+        let dir = tempdir().unwrap();
+        let st = store(&dir);
+        let mut owner = mss::keygen(&[6u8; 32], 2).unwrap();
+        let mut miner = mss::keygen(&[7u8; 32], 2).unwrap();
+        owner.set_next_leaf(1);
+        let o = BondOpening { identifier: [1; 32], unlock_height: 9, owner_pk: owner.master_pk, value: 1, salt: [2; 32] };
+        let msg = register_digest(&o, &None, 0, &None);
+        let reg = BondTx::Register {
+            opening: o, mining_root: None, delegate_until: 0, payout: None,
+            owner_sig: owner.sign(&msg).unwrap().to_bytes(),
+        };
+        miner.set_next_leaf(2);
+        let seal = BondTx::Seal {
+            mine: Some(MineAuth { bond_id: [3; 32], delegate_seq: 0 }),
+            root: [0; 32],
+            sig: miner.sign(&[9u8; 32]).unwrap().to_bytes(),
+        };
+        let b = batch_of(vec![Transaction::Bond(reg), Transaction::Bond(seal)]);
+        st.burn_batch_addresses(&b, 1).unwrap();
+        assert_eq!(st.query_mss_leaf_index(&owner.master_pk).unwrap(), 2);
+        assert_eq!(st.query_mss_leaf_index(&miner.master_pk).unwrap(), 3);
     }
 
     /// THE regression test. An MSS leaf spent through an HTLC predicate must

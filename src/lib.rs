@@ -30,6 +30,11 @@ pub mod sealed;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod mining;
 
+// Bonded PoW on the node: the mining key, the bond operation pool and the
+// bond tail of every template (consensus is in `core::bonds`).
+#[cfg(not(target_arch = "wasm32"))]
+pub mod bond_node;
+
 #[cfg(not(target_arch = "wasm32"))]
 pub mod license;
 

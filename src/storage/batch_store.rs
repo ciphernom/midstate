@@ -74,7 +74,10 @@ impl BatchStore {
     /// Used during a deep reorg to cleanly prune the abandoned fork.
     pub fn truncate(&self, new_tip_height: u64) -> Result<()> {
         let highest = self.highest()?;
-        if new_tip_height >= highest { return Ok(()); }
+        // `highest` is the top stored height, inclusive: truncating to it
+        // deletes that one block. (`>=` here kept it.) An empty table also
+        // reports 0, so check that a block is really there.
+        if new_tip_height > highest || self.load(highest)?.is_none() { return Ok(()); }
 
         // Read the batches BEFORE deleting them: the search index is hash→heights
         // with no reverse map, so the only way to know which entries belong to a
@@ -443,5 +446,23 @@ mod tests {
         assert_eq!(store.highest().unwrap(), 0);
         assert!(store.load(1).unwrap().is_none());
         assert!(store.load(2).unwrap().is_none());
+    }
+
+    /// Truncating to the top height deletes that block: "at or above".
+    #[test]
+    fn truncate_to_the_top_height_deletes_it() {
+        let dir = tempdir().unwrap();
+        let store = setup_store(dir.path());
+        for h in 0..3 {
+            store.save(h, &dummy_batch(h)).unwrap();
+        }
+        store.truncate(2).unwrap();
+        assert!(store.load(2).unwrap().is_none());
+        assert!(store.load(1).unwrap().is_some());
+        // Past the top, and on an empty table: nothing to do.
+        store.truncate(5).unwrap();
+        assert!(store.load(1).unwrap().is_some());
+        let empty = tempdir().unwrap();
+        setup_store(empty.path()).truncate(0).unwrap();
     }
 }

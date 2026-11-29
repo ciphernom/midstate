@@ -9,7 +9,7 @@
 //! `build_block_template_inner` (due to its dependency on `rpc::types`).
 
 use crate::core::types::*;
-use crate::core::{block_reward, decompose_value, CoinbaseOutput};
+use crate::core::{decompose_value, CoinbaseOutput};
 use crate::wallet::{coinbase_seed, coinbase_salt};
 use crate::core::wots;
 use std::path::PathBuf;
@@ -298,7 +298,11 @@ pub enum MinedResult {
     },
 }
 
-/// Generate coinbase outputs for a new block being mined.
+/// Generate coinbase outputs for a new block being mined, totalling
+/// `total_value`: the producer's subsidy plus fees. From bonded PoW's
+/// registration height that subsidy is the bonded split less any royalty
+/// (`core::bonds::Prepared::producer_total`), not `block_reward(height)`;
+/// royalty outputs are added separately (`core::bonds::with_royalty`).
 ///
 /// In solo mode: uses the node's mining seed to derive WOTS keys/addresses/salts.
 /// In pool mode: pays the pool's MSS address and watermarks the miner's payout
@@ -306,11 +310,9 @@ pub enum MinedResult {
 pub fn generate_coinbase(
     mining_seed: &[u8; 32],
     height: u64,
-    total_fees: u64,
+    total_value: u64,
     pool_target: Option<([u8; 32], [u8; 32])>, // (Pool MSS Address, Miner Payout Address)
 ) -> Vec<CoinbaseOutput> {
-    let reward = block_reward(height);
-    let total_value = reward.saturating_add(total_fees);
     let denominations = decompose_value(total_value);
 
     denominations.into_par_iter()
@@ -345,17 +347,16 @@ pub fn generate_coinbase(
         .collect()
 }
 
-/// Append a JSONL entry for every coinbase output created at this height.
-/// The seed itself is deliberately NOT logged (it is derivable from the
-/// node's persistent mining_seed + height + index).
+/// Append a JSONL entry for every coinbase output `generate_coinbase` made
+/// at this height for `total_value`. The seed itself is deliberately NOT
+/// logged (it is derivable from the node's persistent mining_seed + height +
+/// index).
 pub fn log_coinbase(
     mining_seed: &[u8; 32],
     data_dir: &PathBuf,
     height: u64,
-    total_fees: u64,
+    total_value: u64,
 ) {
-    let reward = block_reward(height);
-    let total_value = reward + total_fees;
     let denominations = decompose_value(total_value);
     let log_path = data_dir.join("coinbase_seeds.jsonl");
 
@@ -425,15 +426,23 @@ impl MiningCoordinator {
     pub fn generate_coinbase(
         &self,
         height: u64,
-        total_fees: u64,
+        total_value: u64,
         pool_target: Option<([u8; 32], [u8; 32])>,
     ) -> Vec<CoinbaseOutput> {
-        generate_coinbase(&self.seed, height, total_fees, pool_target)
+        generate_coinbase(&self.seed, height, total_value, pool_target)
     }
 
     /// Convenience wrapper for logging using the coordinator's seed + data_dir.
-    pub fn log_coinbase(&self, height: u64, total_fees: u64) {
-        log_coinbase(&self.seed, &self.data_dir, height, total_fees);
+    pub fn log_coinbase(&self, height: u64, total_value: u64) {
+        log_coinbase(&self.seed, &self.data_dir, height, total_value);
+    }
+
+    /// What this node's solo outputs in `coinbase` carry: those with the
+    /// salts `generate_coinbase` gives them (royalty outputs have others).
+    pub fn own_coinbase_value(&self, height: u64, coinbase: &[CoinbaseOutput]) -> u64 {
+        let salts: std::collections::HashSet<[u8; 32]> =
+            (0..coinbase.len() as u64).map(|i| coinbase_salt(&self.seed, height, i)).collect();
+        coinbase.iter().filter(|cb| salts.contains(&cb.salt)).map(|cb| cb.value).sum()
     }
 }
 
