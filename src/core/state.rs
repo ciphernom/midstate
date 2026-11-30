@@ -151,9 +151,10 @@ pub fn validate_timestamp(
 }
 
 /// The weight a block adds to `depth`: its Proof-of-Work, plus the commit
-/// bonus from `COMMIT_WEIGHT_ACTIVATION_HEIGHT`, capped from
-/// `COMMIT_WEIGHT_CAP_ACTIVATION_HEIGHT`. `height` is the block's own height
-/// (the state's height before the block applies).
+/// bonus from `COMMIT_WEIGHT_ACTIVATION_HEIGHT`, capped at 1/4 of the block's
+/// work from `COMMIT_WEIGHT_CAP_ACTIVATION_HEIGHT` and at 1/64 from
+/// `COMMIT_WEIGHT_CAP_V2_ACTIVATION_HEIGHT` (bonded PoW's Stage A). `height`
+/// is the block's own height (the state's height before the block applies).
 ///
 /// Consensus code: `apply_batch` adds exactly this. Anything that estimates a
 /// chain's work (the alternative-chain pre-check in `node.rs`) must call this
@@ -180,11 +181,20 @@ pub fn block_weight(height: u64, target: &[u8; 32], commit_count: u64) -> u128 {
         // blocks to accrue. Capping the bonus at a fraction of the block's own
         // work keeps the tie-break incentive while restoring the invariant that
         // out-weighting the chain requires majority Proof-of-Work.
-        let commit_bonus = if height >= crate::core::types::COMMIT_WEIGHT_CAP_ACTIVATION_HEIGHT {
-            let cap = block_work
-                .saturating_mul(crate::core::types::COMMIT_WEIGHT_CAP_NUM)
-                / crate::core::types::COMMIT_WEIGHT_CAP_DEN;
-            commit_bonus.min(cap)
+        //
+        // The 1/4 cap still let cheap BLAKE3 work stand in for Walk work: an
+        // attacker who always maxes it out needs only 44.4% of the hashpower.
+        // From Stage A the cap is 1/64 (49.6%; see COMMIT_WEIGHT_CAP_V2_NUM).
+        // The later rule wins if a build orders the heights the other way
+        // (fast-mining puts Stage A first).
+        use crate::core::types::{
+            COMMIT_WEIGHT_CAP_ACTIVATION_HEIGHT, COMMIT_WEIGHT_CAP_DEN, COMMIT_WEIGHT_CAP_NUM,
+            COMMIT_WEIGHT_CAP_V2_ACTIVATION_HEIGHT, COMMIT_WEIGHT_CAP_V2_DEN, COMMIT_WEIGHT_CAP_V2_NUM,
+        };
+        let commit_bonus = if height >= COMMIT_WEIGHT_CAP_V2_ACTIVATION_HEIGHT {
+            commit_bonus.min(block_work.saturating_mul(COMMIT_WEIGHT_CAP_V2_NUM) / COMMIT_WEIGHT_CAP_V2_DEN)
+        } else if height >= COMMIT_WEIGHT_CAP_ACTIVATION_HEIGHT {
+            commit_bonus.min(block_work.saturating_mul(COMMIT_WEIGHT_CAP_NUM) / COMMIT_WEIGHT_CAP_DEN)
         } else {
             commit_bonus
         };
@@ -785,17 +795,56 @@ mod tests {
     /// commit bonus: none, uncapped, capped at a quarter of the block's work.
     #[test]
     fn block_weight_follows_the_commit_bonus_rules() {
-        let mut target = [0xffu8; 32];
-        target[..4].copy_from_slice(&[0, 0, 0, 0x2a]);
+        use crate::core::types::{
+            COMMIT_WEIGHT_ACTIVATION_HEIGHT as ACT, COMMIT_WEIGHT_CAP_ACTIVATION_HEIGHT as CAP,
+            COMMIT_WEIGHT_CAP_V2_ACTIVATION_HEIGHT as V2,
+        };
+        let target = mainnet_like_target();
         let work = calculate_work(&target);
         assert!(work > 50_000_000 && work < 200_000_000, "about mainnet's work per block: {work}");
-        let act = crate::core::types::COMMIT_WEIGHT_ACTIVATION_HEIGHT;
-        let cap = crate::core::types::COMMIT_WEIGHT_CAP_ACTIVATION_HEIGHT;
-        assert_eq!(block_weight(act - 1, &target, 2000), work);
-        assert_eq!(block_weight(act, &target, 2000), work + 2000 * 16_777_216);
-        assert_eq!(block_weight(cap, &target, 2000), work + work / 4);
-        assert_eq!(block_weight(cap, &target, 1), work + 16_777_216);
-        assert_eq!(block_weight(cap, &target, 0), work);
+        assert_eq!(block_weight(ACT - 1, &target, 2000), work);
+        // Production order: uncapped, then 1/4, then 1/64 at Stage A.
+        // (fast-mining puts Stage A first, so only the last stage shows.)
+        if V2 > CAP {
+            assert_eq!(block_weight(ACT, &target, 2000), work + 2000 * 16_777_216);
+            assert_eq!(block_weight(CAP, &target, 2000), work + work / 4);
+            assert_eq!(block_weight(CAP, &target, 1), work + 16_777_216);
+            assert_eq!(block_weight(V2 - 1, &target, 2000), work + work / 4);
+        }
+        let late = V2.max(CAP).max(ACT);
+        assert_eq!(block_weight(late, &target, 2000), work + work / 64);
+        assert_eq!(block_weight(late, &target, 1), work + work / 64, "one Commit fills the lower cap");
+        assert_eq!(block_weight(late, &target, 0), work);
+    }
+
+    /// About mainnet's work per block (~1.02e8, against ~1.05e8 measured).
+    fn mainnet_like_target() -> [u8; 32] {
+        let mut target = [0xffu8; 32];
+        target[..4].copy_from_slice(&[0, 0, 0, 0x2a]);
+        target
+    }
+
+    /// Audit M10: an attacker who always maxes out the bonus, against honest
+    /// blocks that carry no Commits. Under the 1/4 cap 44.5% of the blocks
+    /// out-weighed 55.5%; under the 1/64 cap it takes more than 49.6%.
+    #[test]
+    fn the_lower_cap_needs_a_majority_again() {
+        use crate::core::types::{
+            COMMIT_WEIGHT_ACTIVATION_HEIGHT as ACT, COMMIT_WEIGHT_CAP_ACTIVATION_HEIGHT as CAP,
+            COMMIT_WEIGHT_CAP_V2_ACTIVATION_HEIGHT as V2,
+        };
+        let t = mainnet_like_target();
+        // Weight of `share` per mille of the blocks, with or without Commits.
+        let depth = |height: u64, share: u128, commits: u64| share * block_weight(height, &t, commits);
+        let late = V2.max(CAP).max(ACT);
+        assert!(depth(late, 445, 2000) < depth(late, 555, 0));
+        assert!(depth(late, 495, 2000) < depth(late, 505, 0), "49.5% still loses");
+        assert!(depth(late, 497, 2000) > depth(late, 503, 0), "49.7% wins: the threshold is 64/129");
+        if V2 > CAP {
+            assert!(depth(CAP, 445, 2000) > depth(CAP, 555, 0), "what the 1/4 cap allowed");
+        }
+        // Ties on one parent still go to the block with a Commit.
+        assert!(block_weight(late, &t, 1) > block_weight(late, &t, 0));
     }
 
     /// A full block of Commits must never out-weigh the block's own PoW after

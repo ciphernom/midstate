@@ -7159,13 +7159,7 @@ async fn sync_from_genesis(data_dir: PathBuf, peer_addr: String, port: u16) -> R
 }
 
 fn audit_depth(data_dir: PathBuf) -> Result<()> {
-    use midstate::core::types::{
-        State, Transaction,
-        COMMIT_WEIGHT_ACTIVATION_HEIGHT,
-        COMMIT_WEIGHT_CAP_ACTIVATION_HEIGHT,
-        COMMIT_WEIGHT_CAP_NUM,
-        COMMIT_WEIGHT_CAP_DEN,
-    };
+    use midstate::core::types::{State, Transaction, COMMIT_WEIGHT_ACTIVATION_HEIGHT};
     use primitive_types::U256;
 
     let db_path = data_dir.join("db");
@@ -7231,14 +7225,10 @@ fn audit_depth(data_dir: PathBuf) -> Result<()> {
             0
         };
 
-        let bonus = if height >= COMMIT_WEIGHT_CAP_ACTIVATION_HEIGHT {
-            let cap = work.saturating_mul(COMMIT_WEIGHT_CAP_NUM)
-                / COMMIT_WEIGHT_CAP_DEN;
-
-            raw_bonus.min(cap)
-        } else {
-            raw_bonus
-        };
+        // What consensus credits (`block_weight`: the 1/4 cap, then 1/64 from
+        // bonded PoW's Stage A), so the audit can never drift from it.
+        let bonus = midstate::core::state::block_weight(height, &batch.target, commits as u64)
+            .saturating_sub(work);
 
         if bonus < raw_bonus {
             capped_blocks += 1;

@@ -1183,6 +1183,38 @@ pub const COMMIT_WEIGHT_CAP_ACTIVATION_HEIGHT: u64 = 300_000;
 pub const COMMIT_WEIGHT_CAP_NUM: u128 = 1;
 pub const COMMIT_WEIGHT_CAP_DEN: u128 = 4;
 
+/// Activation height for the lower commit-weight cap
+/// (`COMMIT_WEIGHT_CAP_V2_NUM` / `COMMIT_WEIGHT_CAP_V2_DEN`): bonded PoW's
+/// Stage A, the hard fork every node takes anyway.
+///
+/// # Reasoning
+/// A 1/4 cap still lets cheap work buy weight. A Commit's 2^24 credit is
+/// BLAKE3, while a block's work is the Walk: at mainnet difficulty (~1.05e8
+/// per block) two self-mined 24-bit Commits, milliseconds of CPU, fill the
+/// cap. An attacker who always does that out-weighs honest blocks that carry
+/// no Commits with 1/(2 + 1/4) = 44.4% of the hashpower, not a majority.
+///
+/// # Safety / Invariants
+/// - **Consensus-critical:** applied by `block_weight` from exactly this
+///   height; below it the 1/4 cap (or none) applies as before.
+pub const COMMIT_WEIGHT_CAP_V2_ACTIVATION_HEIGHT: u64 = crate::core::bonded_pow::REGISTER_HEIGHT;
+
+/// The commit bonus from `COMMIT_WEIGHT_CAP_V2_ACTIVATION_HEIGHT`: at most
+/// 1/64 of the block's own Proof-of-Work.
+///
+/// # Reasoning
+/// - **Majority again, near enough.** With the bonus always maxed out, an
+///   attacker needs 1/(2 + 1/64) = 64/129 ≈ 49.6% of the hashpower.
+/// - **Ties still go to the block that carries Commits.** Two blocks on the
+///   same parent have the same target (it depends only on the height and the
+///   parent's timestamp), so the same Proof-of-Work: any bonus at all decides
+///   between them, and 1/64 of a block is well above one hash.
+/// - **The inclusion incentive is unchanged in kind.** At mainnet difficulty
+///   one Commit (2^24) already exceeds 1/64 of a block, as two exceed 1/4, so
+///   the bonus was, and stays, earned by the first Commit or two.
+pub const COMMIT_WEIGHT_CAP_V2_NUM: u128 = 1;
+pub const COMMIT_WEIGHT_CAP_V2_DEN: u128 = 64;
+
 /// Activation height for `OP_SUM_INPUT_VALUE`.
 ///
 /// # Reasoning

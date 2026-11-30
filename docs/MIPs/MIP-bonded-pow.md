@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Draft for public review, revision 4; implemented for testnet (Section 13); not ratified |
+| Status | Draft for public review, revision 5; implemented for testnet (Section 13); not ratified |
 | Type | Consensus hard fork (monetary policy and authenticated state) |
 | Target | Midstate mainnet; testnet first |
 | Source baseline | `ciphernom/midstate` main at `edde915` (29 November 2026) with revisions 2 and 3 of this folder applied. The implementation (Section 13) is a patch on that tree. |
@@ -12,6 +12,10 @@
 | Candidate capital ramp end | 1,055,600 |
 | Legacy snapshot | Last Midstate block timestamped before 2026-11-28 14:33:36 UTC (this MIP's publication); exact heights and list fixed at release |
 | Dependencies | Native MDS, existing BLAKE3/WOTS/MSS and script rules only |
+
+## Revision 5 changes
+
+- **Stage A also lowers the commit-weight cap from 1/4 to 1/64 of a block's Proof-of-Work.** A Commit's 2^24 credit is cheap BLAKE3 work standing in for Walk work, and at mainnet difficulty two self-mined Commits fill a 1/4 cap, so an attacker who always does that out-weighs honest blocks without Commits with 44.4% of the hashpower. At 1/64 that takes 64/129 ≈ 49.6%. Ties between blocks on one parent still go to the block with a Commit (both have the same target, so any bonus decides), and the bonus is still earned by the first Commit, as it was by the first two. The change rides on Stage A because every node upgrades for it anyway (Sections 12 and 14).
 
 ## Revision 4 changes
 
@@ -503,7 +507,7 @@ Proposed fixed heights, chosen to put Stage A about six weeks after release. Hei
 | Height | Event | Time from previous milestone |
 |---:|---|---|
 | 400,000 | Existing coinbase maturity fork (not changed by this MIP) | — |
-| 460,000 | Stage A: hard fork; registration, delegation, seals and the bond commitment enabled; original subsidy retained | ~41.7 days |
+| 460,000 | Stage A: hard fork; registration, delegation, seals and the bond commitment enabled; original subsidy retained; commit-weight cap lowered to 1/64 | ~41.7 days |
 | 480,160 | Earliest eligibility for bonds registered at Stage A | 14 days |
 | 525,600 | Existing first scheduled halving (not changed by this MIP) | ~31.6 days |
 | 530,000 | Stage B: taper, phi ramp and legacy royalty start; beta = 0 at this height, first reduction possible at next height | ~3.1 days |
@@ -526,7 +530,7 @@ No new checkpoint or consensus vote is required by the design itself. Users must
 
 ## 13. Implementation
 
-The patch implementing this revision applies on top of revision 3 of this folder (`edde915` with `bonded-pow-rev2.patch`, `01-arithmetic.patch` and `bonded-pow-rev3.patch`). It changes no existing rule below Stage A and no existing encoding.
+The implementation applies on top of revision 3 of this folder (`edde915` with `bonded-pow-rev2.patch`, `01-arithmetic.patch` and `bonded-pow-rev3.patch`). It changes no existing rule below Stage A and no existing encoding. The revision 5 cap applies on top of the implementation and the follow-up patches.
 
 | Path | What it does |
 |---|---|
@@ -534,7 +538,7 @@ The patch implementing this revision applies on top of revision 3 of this folder
 | `src/core/legacy_bonds.rs` (new) | The legacy list, generated at release; empty until then |
 | `src/core/bonds.rs` (new) | Bond transactions and digests, `BondState` (records, ring, never-issued counter, root), `scan_block`, `prepare`, `check_coinbase`, `verify_seal`, template helpers |
 | `src/core/types.rs` | `Transaction::Bond` (variant 3) with the derived binary encoding and the JSON fold alias; `Batch::header()` folds bond transactions; `State.bonds` |
-| `src/core/state.rs` | Section 9 in `apply_batch_internal`, on every apply path |
+| `src/core/state.rs` | Section 9 in `apply_batch_internal`, on every apply path; `block_weight`, the weight a block adds to depth, with the 1/64 commit-weight cap from Stage A (`COMMIT_WEIGHT_CAP_V2_*` in `types.rs`) |
 | `src/core/transaction.rs`, `src/mempool.rs` | Bond transactions fold into the midstate and never enter the mempool |
 | `src/storage.rs`, `src/storage/*.rs` | State migration (V5 fallback), bond signatures in the MSS leaf index, never-issued in the rich-list index, indexes skip bond transactions |
 | `src/bond_node.rs` (new) | The mining key file (leaf reserved on disk before each signature), the bond operation pool, the bond tail every template ends with |
@@ -598,6 +602,7 @@ Legacy royalty, with S = 536,870,912: R = 0 at 529,999; 8,388,608 at 530,000 wit
 | Floor | Registration below Q_MIN · price(h) rejected at the exact boundary; the floor is not re-checked at use. |
 | Delegation rotation | Same bond ID retains count; rotate keys mid-window and reorg. |
 | Collateral recycling | Registration maturity W; test boundary h−W, eligibility end at unlock − MARGIN, and fresh re-lock. |
+| Cheap weight from Commits | From Stage A a block's commit bonus is at most 1/64 of its Proof-of-Work (`block_weight`), so a fork that always maxes it out needs 64/129 ≈ 49.6% of the hashpower; test the cap on both sides of Stage A and that a Commit still breaks a same-parent tie. |
 | Selling straight after use | Eligibility ends MARGIN blocks before unlock: no bond can authorize a block within 30 days of becoming spendable. |
 | Invalid proof or wrong script | Recompute coin ID and canonical compiler output; reject nonexistent coin, bad opening, early spend and duplicate registration. |
 | Signature replay | Domain/network/coin/sequence binding; post-PoW signature binds exact candidate, parent and work. Replay against another parent, bond or nonce fails. |
