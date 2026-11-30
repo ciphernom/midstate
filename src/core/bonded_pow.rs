@@ -11,7 +11,7 @@
 //!
 //! No node, storage or signature integration. Callers pass values they have
 //! already validated: a live, registered, eligible bond and its window count.
-//! All values are base MDS units. The constants are testnet candidates.
+//! All values are base MDS units. These are the values Midstate v7.0.0 ships.
 
 use super::types::{block_reward, cumulative_reward};
 

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Draft for public review, revision 5; implemented for testnet (Section 13); not ratified |
+| Status | Revision 5; released in Midstate v7.0.0, Stage A at height 460,000 (implementation: Section 13) |
 | Type | Consensus hard fork (monetary policy and authenticated state) |
 | Target | Midstate mainnet; testnet first |
 | Source baseline | `ciphernom/midstate` main at `edde915` (29 November 2026) with revisions 2 and 3 of this folder applied. The implementation (Section 13) is a patch on that tree. |
@@ -10,7 +10,7 @@
 | Candidate taper start | 530,000 |
 | Candidate full enforcement | 659,600 |
 | Candidate capital ramp end | 1,055,600 |
-| Legacy snapshot | Last Midstate block timestamped before 2026-11-28 14:33:36 UTC (this MIP's publication); exact heights and list fixed at release |
+| Legacy snapshot | Midstate block 398,337 (14:33:30 UTC, the last before this MIP's publication at 2026-11-28 14:33:36 UTC) and Midwimble block 63,498; 24 entries, 3,328 gMDS (Section 7A) |
 | Dependencies | Native MDS, existing BLAKE3/WOTS/MSS and script rules only |
 
 ## Revision 5 changes
@@ -30,7 +30,7 @@
 
 ## Revision 3 changes
 
-- **A royalty for Midwimble bonders (Section 7A).** From taper start, every block pays 1/64 of its scheduled subsidy to one bond on a fixed legacy list: the Midwimble bonds registered when this MIP was published. The bond is picked by height, in proportion to value. On a 97-bond list, a 128 gMDS listed bond earns about 33% of its value a year while it stays locked. Whether a block owes the royalty depends only on height and the list. A royalty owed to a bond that has not registered is never issued, so producers gain nothing by leaving registrations out of their blocks.
+- **A royalty for Midwimble bonders (Section 7A).** From taper start, every block pays 1/64 of its scheduled subsidy to one bond on a fixed legacy list: the Midwimble bonds registered when this MIP was published. The bond is picked by height, in proportion to value. The list fixed at release has 24 entries worth 3,328 gMDS, on which a 128 gMDS listed bond earns about 123% of its value a year while it stays locked. Whether a block owes the royalty depends only on height and the list. A royalty owed to a bond that has not registered is never issued, so producers gain nothing by leaving registrations out of their blocks.
 - **Quota stays neutral.** A grandfathered quota price was considered and rejected. The listed bonds already cover 1.18x the network's quota at taper start, and coins that are locked anyway cost nothing to delegate. Holders would undercut each other towards zero rent, and the largest miner would get capacity almost free (Section 11.10). Listed bonds therefore pay price(h) like any other, and the capital requirement still binds.
 - **MDW holders are not covered.** Midstate consensus cannot see MDW balances (Section 15).
 
@@ -105,7 +105,7 @@ This requires a hard fork: exact coinbase validation changes and every block fro
 
 The window counts block slots, not time. A fixed count of slots is sufficient because quota is an allocation of scheduled block issuance. It removes direct timestamp control over quota, makes the retained history exactly bounded, and avoids subsidy collapse when the network produces blocks faster than target. Calendar durations are nominal. If wall-clock aging is an explicit policy objective, it is a separate variant requiring retention bounds and additional tests; do not mix the rules at activation.
 
-phi(h) and Q_MIN are the only capital parameters; W, MARGIN and L are mechanics. The royalty rate (`ROYALTY_SHIFT`) and the legacy list are the only legacy parameters. The phi ramp starts with the taper, so Stage B opens at a requirement of 10,556 gMDS, close to the reported census. It ends 3 days after the second halving. Public review proposed a 10% cap. This draft uses 5% because the 10% schedule needs 6.4x the census bonded by the end of the ramp and an entry stake of 219 days of expected output (Section 11.2). The values above are testnet candidates. There is no adjustment authority: changing them after activation requires a new public consensus proposal.
+phi(h) and Q_MIN are the only capital parameters; W, MARGIN and L are mechanics. The royalty rate (`ROYALTY_SHIFT`) and the legacy list are the only legacy parameters. The phi ramp starts with the taper, so Stage B opens at a requirement of 10,556 gMDS, close to the reported census. It ends 3 days after the second halving. Public review proposed a 10% cap. This draft uses 5% because the 10% schedule needs 6.4x the census bonded by the end of the ramp and an entry stake of 219 days of expected output (Section 11.2). Midstate v7.0.0 ships the values above. There is no adjustment authority: changing them after activation requires a new public consensus proposal.
 
 ## 5. Native bond registration and delegation
 
@@ -223,7 +223,16 @@ Bonds registered on Midwimble before this MIP was published receive a royalty ou
 
 **Legacy list.** The list is a constant in consensus code: the Midstate coin ID, value and royalty end `until = bonded_until − MARGIN` of every bond in Midwimble's registered bond set at the snapshot, sorted by coin ID. Midwimble's bond ID is the Midstate coin ID, so the list comes straight from that set. The Midstate snapshot is the last block timestamped before this MIP's publication (commit `6574ee4`, 2026-11-28 14:33:36 UTC); the Midwimble snapshot is its last block at or before that block's timestamp. Entries below 2^37 (Midwimble's mainnet minimum) are left out, and so are entries whose `until` is at or below ROYALTY_FROM = 530,000, which could never be paid.
 
-`legacy_snapshot.py` builds the list from a Midwimble node's `/bonds` output at the snapshot, as the file `src/core/legacy_bonds.rs` that `LEGACY_BONDS` includes. Publish that output, the file and its SHA-256 with the release, so anyone can rebuild and compare. A test checks the list is sorted by coin ID with no duplicates, power-of-two values, a total below 2^64 and every entry payable. Consensus never reads Midwimble: it only matches Midstate coin IDs against the constant, and every listed coin must still pass Midstate's own registration checks before it is paid. The list is closed. Nothing can be added, and an entry stops being owed anything at its `until`.
+`legacy_snapshot.py` builds the list from a Midwimble node's `/bonds` output at the snapshot, as the file `src/core/legacy_bonds.rs` that `LEGACY_BONDS` includes. Publish that output, the file and its SHA-256 with the release, so anyone can rebuild and compare.
+
+**The list in v7.0.0.** The Midstate snapshot is block 398,337 (timestamp 1795876410), the Midwimble snapshot block 63,498 (timestamp 1795876230). `legacy_capture.py` found both, and saved the bonds Midwimble's explorer listed on 2026-11-30 that were registered by block 63,498, with the raw responses, as `docs/MIPs/legacy_capture.json`. A bond only leaves Midwimble's set once its lock ends within 43,200 blocks of the chain, around Midstate height 449,000 at the capture, so none that could be paid had left since the snapshot. Of the 90 bonds in the set, 66 end their locks at or below 573,200 and could never be paid; the other 24, worth 3,328 gMDS, make the list. The SHA-256 of the canonical list is `aff86bfcf64a4b8aa5ab7faaeb28d24c04fc3861e2de6302b1386da2288c6b22`:
+
+```text
+python3 docs/MIPs/legacy_snapshot.py docs/MIPs/legacy_capture.json \
+    --midstate-height 398337 --midwimble-height 63498
+```
+
+rebuilds `src/core/legacy_bonds.rs` byte for byte and prints it. A test checks the list is sorted by coin ID with no duplicates, power-of-two values, a total below 2^64 and every entry payable. Consensus never reads Midwimble: it only matches Midstate coin IDs against the constant, and every listed coin must still pass Midstate's own registration checks before it is paid. The list is closed. Nothing can be added, and an entry stops being owed anything at its `until`.
 
 **Registration.** A listed coin registers like any other bond (Section 5) and may add a payout address. The address is covered by the owner's signature and fixed for the life of the record. A listed coin registered without one earns no royalty, and an unlisted coin may not carry one. Registration follows Section 5.1's checks, so a listed coin must register more than W blocks before its `until`; its royalty is paid from the block after registration, with no maturity wait.
 
@@ -252,7 +261,7 @@ The design rests on these properties:
 - **Co-bonds too.** A co-bond (a bond locked on a pool's Midwimble mining key, with the co-bonder's own owner key) is a coin in Midwimble's set like any other. Its owner registers it with their own key and names their own payout address, so the royalty goes to the co-bonder, not the pool.
 - **Coins, not people.** Every bond in Midwimble's set at the snapshot qualifies, whoever owns it.
 
-At the candidate rate, a 128 gMDS bond on a 97-bond list earns about 0.116 gMDS a day while S = 0.5 gMDS: 33% of its value a year, and half that after the second halving. Producers pay at most 1/64 = 1.5625% of scheduled subsidy, falling as listed locks end, until the last entry's `until`. That is around height 890,000 at the latest, because Midwimble caps a bond's lock at a year past its registration.
+At the candidate rate, a 128 gMDS bond on a 97-bond list would earn about 0.116 gMDS a day while S = 0.5 gMDS: 33% of its value a year. The list fixed at release has 24 entries worth 3,328 gMDS, so a 128 gMDS listed bond earns about 0.433 gMDS a day, 123% of its value a year. Every listed lock ends before the second halving, so S stays at 0.5 gMDS throughout, and if every entry registers the royalty pays out about 1,620 gMDS in all. Producers pay at most 1/64 = 1.5625% of scheduled subsidy, falling as listed locks end, until the last entry's `until`. That is around height 890,000 at the latest, because Midwimble caps a bond's lock at a year past its registration.
 
 ## 8. Never-issued accounting
 
@@ -480,17 +489,21 @@ The royalty pays listed holders directly, at a rate nothing else depends on:
 |---|---:|---:|
 | Royalty pot per day | 11.25 gMDS | 5.62 gMDS |
 | Per 128 gMDS listed bond per day (97-bond list) | 0.1160 gMDS | 0.0580 gMDS |
-| Per year, as a share of the bond | 33.1% | 16.5% |
+| Per year, as a share of the bond (97-bond list) | 33.1% | 16.5% |
+| Per 128 gMDS listed bond per day (v7.0.0 list: 24 entries, 3,328 gMDS) | 0.4327 gMDS | — |
+| Per year, as a share of the bond (v7.0.0 list) | 123.4% | — |
+
+Every lock on the v7.0.0 list ends before S falls to 0.25 gMDS.
 
 Lifetime royalty of a 128 gMDS listed bond registered by 530,000, up to its royalty end `until` (the same height at which its mining eligibility ends):
 
-| Royalty end (until) | Royalty (gMDS) | Share of the bond |
-|---:|---:|---:|
-| 600,000 | 5.64 | 4.40% |
-| 656,800 | 10.21 | 7.98% |
-| 700,000 | 13.69 | 10.70% |
-| 800,000 | 21.75 | 16.99% |
-| 887,000 | 28.75 | 22.46% |
+| Royalty end (until) | Royalty, 97-bond list (gMDS) | Share of the bond | Royalty, v7.0.0 list (gMDS) | Share of the bond |
+|---:|---:|---:|---:|---:|
+| 600,000 | 5.64 | 4.40% | 21.03 | 16.43% |
+| 656,800 | 10.21 | 7.98% | 38.10 | 29.77% |
+| 700,000 | 13.69 | 10.70% | 51.08 | 39.91% |
+| 800,000 | 21.75 | 16.99% | 81.13 | 63.38% |
+| 887,000 | 28.75 | 22.46% | 107.27 | 83.81% |
 
 The reward therefore grows with the lock a holder already committed to. A rate of 1/32 doubles these figures (66.1% a year at S = 0.5); 1/128 halves them (16.5%).
 
@@ -502,7 +515,7 @@ The game checks were simulated over heights 530,000 to 887,000:
 
 ## 12. Activation and rollout
 
-Proposed fixed heights, chosen to put Stage A about six weeks after release. Heights are authoritative; wall-clock intervals below assume 60-second blocks. The live tip was not verified through the public RPC for this revision: confirm it before release, and move the whole schedule together if Stage A would come less than about six weeks after the binaries ship.
+Proposed fixed heights, chosen to put Stage A about six weeks after release. Heights are authoritative; wall-clock intervals below assume 60-second blocks. At release, on 2026-11-30, the public node's tip was 400,965: 59,035 blocks, about 41 days, before Stage A.
 
 | Height | Event | Time from previous milestone |
 |---:|---|---|
@@ -516,7 +529,7 @@ Proposed fixed heights, chosen to put Stage A about six weeks after release. Hei
 | 1,051,200 | Existing second scheduled halving (not changed by this MIP) | ~271.9 days |
 | 1,055,600 | phi reaches 5% and stays there | ~3.1 days |
 
-Before release, fix the legacy snapshot heights and publish the captured `/bonds` output, the generated `src/core/legacy_bonds.rs` and its SHA-256 (Section 7A). Listed holders can register with a payout address from Stage A; the royalty starts at Stage B, 70,000 blocks (about 49 days) later. Between Stage A and B, track valid bonded blocks for quota history while maintaining full scheduled subsidy. Unbonded blocks remain valid at every stage. Stage A changes the block format (every block ends with a seal) even though the reward is unchanged, so **460,000 is the actual hard-fork height**, not 530,000. Testnet uses smaller constants under the `fast-mining` feature (registration 60, taper 100, full 160, window 32, margin 16, ramp 400), as it already does for existing activations; production builds never use them.
+The legacy snapshot is Midstate block 398,337 and Midwimble block 63,498; the captured bonds (`docs/MIPs/legacy_capture.json`), the generated `src/core/legacy_bonds.rs` and its SHA-256 ship with v7.0.0 (Section 7A). Listed holders can register with a payout address from Stage A; the royalty starts at Stage B, 70,000 blocks (about 49 days) later. Between Stage A and B, track valid bonded blocks for quota history while maintaining full scheduled subsidy. Unbonded blocks remain valid at every stage. Stage A changes the block format (every block ends with a seal) even though the reward is unchanged, so **460,000 is the actual hard-fork height**, not 530,000. Testnet uses smaller constants under the `fast-mining` feature (registration 60, taper 100, full 160, window 32, margin 16, ramp 400), as it already does for existing activations; production builds never use them.
 
 Release gate (off-chain engineering and community process, never a local consensus switch):
 
@@ -535,7 +548,8 @@ The implementation applies on top of revision 3 of this folder (`edde915` with `
 | Path | What it does |
 |---|---|
 | `src/core/bonded_pow.rs` | The arithmetic: price, floor, eligibility, split, royalty, pick (unchanged rules; new heights; `phi_ppm` for display) |
-| `src/core/legacy_bonds.rs` (new) | The legacy list, generated at release; empty until then |
+| `src/core/legacy_bonds.rs` (new) | The legacy list, generated for v7.0.0 by `legacy_snapshot.py` from `docs/MIPs/legacy_capture.json` |
+| `docs/MIPs/legacy_capture.py`, `legacy_capture.json` (new) | Finds the two snapshot blocks and saves the bond set they fix, with the raw responses (Section 7A) |
 | `src/core/bonds.rs` (new) | Bond transactions and digests, `BondState` (records, ring, never-issued counter, root), `scan_block`, `prepare`, `check_coinbase`, `verify_seal`, template helpers |
 | `src/core/types.rs` | `Transaction::Bond` (variant 3) with the derived binary encoding and the JSON fold alias; `Batch::header()` folds bond transactions; `State.bonds` |
 | `src/core/state.rs` | Section 9 in `apply_batch_internal`, on every apply path; `block_weight`, the weight a block adds to depth, with the 1/64 commit-weight cap from Stage A (`COMMIT_WEIGHT_CAP_V2_*` in `types.rs`) |
@@ -671,6 +685,6 @@ Primary source references, pinned to `edde915`:
 - [core/mss.rs](https://github.com/ciphernom/midstate/blob/edde915f3b9a045fba48aea03fb815f3994c8c3c/src/core/mss.rs) — stateful signatures, signature encoding and verification.
 - [node.rs](https://github.com/ciphernom/midstate/blob/edde915f3b9a045fba48aea03fb815f3994c8c3c/src/node.rs), [mining.rs](https://github.com/ciphernom/midstate/blob/edde915f3b9a045fba48aea03fb815f3994c8c3c/src/mining.rs), [rpc/types.rs](https://github.com/ciphernom/midstate/blob/edde915f3b9a045fba48aea03fb815f3994c8c3c/src/rpc/types.rs) — local/external template construction and coinbase generation.
 - [rpc/handlers.rs](https://github.com/ciphernom/midstate/blob/edde915f3b9a045fba48aea03fb815f3994c8c3c/src/rpc/handlers.rs) — supply report and its verification.
-- [Public explorer](https://rpc.cypherpunk.gold/) — live tip not retrieved for this revision.
+- [Public explorer](https://rpc.cypherpunk.gold/) — tip 400,965 on 2026-11-30, when the legacy list was captured.
 
 **Design principle:** Work earns subsidy. Locked MDS determines how efficiently it is earned, at a price that rises with supply. Withheld subsidy is never issued. No external cryptographic assumption is imported.
