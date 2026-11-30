@@ -66,7 +66,20 @@ pub async fn get_state(State(node): State<AppState>) -> Json<GetStateResponse> {
         webrtc_addrs, 
         header_hash: hex::encode(state.header_hash),
         is_syncing: node.is_syncing(),
+        history_from: node.storage.history_floor(),
     })
+}
+
+/// Refuses a request for history this node has pruned. Without this, a
+/// pruned node answered `/filters` with an empty list (also the answer past
+/// the tip) and `/scan` by skipping the missing blocks, so a wallet restoring
+/// against it missed its older coins without being told.
+fn require_history(node: &AppState, from: u64) -> Result<(), ErrorResponse> {
+    let lowest = node.storage.history_floor();
+    if from < lowest {
+        return Err(ErrorResponse { error: crate::storage::pruned_request_error(from, lowest) });
+    }
+    Ok(())
 }
 
 fn parse_hex32(hex_str: &str, label: &str) -> Result<[u8; 32], ErrorResponse> {
@@ -395,6 +408,8 @@ pub async fn scan_addresses(
     if req.addresses.is_empty() {
         return Err(ErrorResponse { error: "No addresses to scan".into() });
     }
+    // Before the proof of work is spent on it.
+    require_history(&node, req.start_height)?;
     let pow = req.pow.as_ref().ok_or_else(|| ErrorResponse {
         error: "Scan requires proof-of-work — see /pow_params".into(),
     })?;
@@ -648,6 +663,7 @@ pub async fn get_filters(
     let count = (req.end_height.saturating_sub(req.start_height)).min(1000);
     let end = req.start_height + count;
 
+    require_history(&node, req.start_height)?;
     let store = &node.storage.batches;
 
     let mut filters = Vec::new();
@@ -747,7 +763,10 @@ pub async fn get_batch(
 
     let batch = store.load(height)
         .map_err(|e| ErrorResponse { error: e.to_string() })?
-        .ok_or_else(|| ErrorResponse { error: format!("Batch at height {} not found", height) })?;
+        .ok_or_else(|| match require_history(&node, height) {
+            Err(pruned) => pruned,
+            Ok(()) => ErrorResponse { error: format!("Batch at height {} not found", height) },
+        })?;
 
     // Serialize to JSON, then strip the witness arrays to save bandwidth
     let mut val = serde_json::to_value(&batch)

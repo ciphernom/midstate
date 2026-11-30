@@ -24,6 +24,11 @@ use std::sync::Arc;
 //  BATCH STORE IMPLEMENTATION
 // ═══════════════════════════════════════════════════════════════════════════
 
+/// Heights one pruning transaction removes (`BatchStore::prune_tail`): it
+/// bounds both the blocks a prune holds in memory and how long it holds the
+/// database's write lock.
+pub const PRUNE_CHUNK: u64 = 256;
+
 #[derive(Debug, Clone)]
 pub struct BatchStore {
     db: Arc<Database>,
@@ -122,7 +127,9 @@ impl BatchStore {
     /// Prunes ancient historical data from the *bottom* of the database.
     /// Deletes all blocks, headers, and filters with height < `up_to_height`.
     ///
-    /// This is the correct method for routine pruning of old history.
+    /// This is the correct method for routine pruning of old history. It works
+    /// in chunks of `PRUNE_CHUNK` heights, one write transaction each, and
+    /// returns how many heights it covered.
     /// It is the opposite of `truncate()`, which is used for reorgs (deletes the tip).
     ///
     /// # Formal Specification
@@ -131,44 +138,51 @@ impl BatchStore {
     /// Post: ∀ h < up_to_height: data for height h has been removed
     ///       (if it existed)
     /// ```
-    pub fn prune_tail(&self, up_to_height: u64) -> Result<()> {
-        // Establish the range first, so we can read the doomed batches before the
-        // write transaction removes them (see truncate() for why the index needs
-        // them).
-        let lowest = match self.lowest()? {
-            Some(h) => h,
-            None => return Ok(()),              // database is empty
-        };
-        if lowest >= up_to_height {
-            return Ok(());                      // nothing to prune
-        }
-
-        let mut doomed: Vec<(u64, Batch)> = Vec::new();
-        for height in lowest..up_to_height {
-            if let Some(batch) = self.load(height)? {
-                doomed.push((height, batch));
+    pub fn prune_tail(&self, up_to_height: u64) -> Result<u64> {
+        // A chunk per write transaction. All at once, the first prune of a
+        // node with its whole history (just synced, or `--prune` newly turned
+        // on) read every doomed block into memory before deleting any, and
+        // held one write transaction across the whole chain.
+        let mut pruned = 0u64;
+        loop {
+            let lowest = match self.lowest()? {
+                Some(h) => h,
+                None => return Ok(pruned),       // database is empty
+            };
+            if lowest >= up_to_height {
+                return Ok(pruned);               // nothing (more) to prune
             }
-        }
+            let end = lowest.saturating_add(PRUNE_CHUNK).min(up_to_height);
 
-        let write_txn = self.db.begin_write()?;
-        {
-            let mut b = write_txn.open_table(super::BATCHES_TABLE)?;
-            let mut h = write_txn.open_table(super::HEADERS_TABLE)?;
-            let mut f = write_txn.open_table(super::FILTERS_TABLE)?;
-
-            for height in lowest..up_to_height {
-                b.remove(height)?;
-                h.remove(height)?;
-                f.remove(height)?;
+            // Read the doomed batches before the write transaction removes
+            // them (see truncate() for why the index needs them).
+            let mut doomed: Vec<(u64, Batch)> = Vec::new();
+            for height in lowest..end {
+                if let Some(batch) = self.load(height)? {
+                    doomed.push((height, batch));
+                }
             }
+
+            let write_txn = self.db.begin_write()?;
+            {
+                let mut b = write_txn.open_table(super::BATCHES_TABLE)?;
+                let mut h = write_txn.open_table(super::HEADERS_TABLE)?;
+                let mut f = write_txn.open_table(super::FILTERS_TABLE)?;
+
+                for height in lowest..end {
+                    b.remove(height)?;
+                    h.remove(height)?;
+                    f.remove(height)?;
+                }
+            }
+            // Drop the index entries too. A pruned block whose hashes still resolve
+            // would send search to a height it can no longer load.
+            for (height, batch) in &doomed {
+                super::search_index::unindex_batch_in_txn(&write_txn, *height, batch)?;
+            }
+            write_txn.commit()?;
+            pruned += end - lowest;
         }
-        // Drop the index entries too. A pruned block whose hashes still resolve
-        // would send search to a height it can no longer load.
-        for (height, batch) in &doomed {
-            super::search_index::unindex_batch_in_txn(&write_txn, *height, batch)?;
-        }
-        write_txn.commit()?;
-        Ok(())
     }
 
     /// Persists a new block to the database. Atomically writes the full Batch, 
@@ -464,5 +478,29 @@ mod tests {
         assert!(store.load(1).unwrap().is_some());
         let empty = tempdir().unwrap();
         setup_store(empty.path()).truncate(0).unwrap();
+    }
+
+    /// A prune over more than one chunk removes the blocks, headers and
+    /// filters below the floor, keeps the rest, and counts the heights.
+    #[test]
+    fn prune_tail_works_through_several_chunks() {
+        let dir = tempdir().unwrap();
+        let store = setup_store(dir.path());
+        let batch = dummy_batch(7);
+        for h in 0..2 * PRUNE_CHUNK + 50 {
+            store.save(h, &batch).unwrap();
+        }
+        let floor = 2 * PRUNE_CHUNK + 10;
+        assert_eq!(store.prune_tail(floor).unwrap(), floor);
+        assert_eq!(store.lowest().unwrap(), Some(floor));
+        for h in [0, PRUNE_CHUNK, floor - 1] {
+            assert!(store.load(h).unwrap().is_none());
+            assert!(store.load_header(h).unwrap().is_none());
+            assert!(store.load_filter(h).unwrap().is_none());
+        }
+        assert!(store.load(floor).unwrap().is_some());
+        assert!(store.load_header(floor).unwrap().is_some());
+        assert!(store.load_filter(floor).unwrap().is_some());
+        assert_eq!(store.prune_tail(floor).unwrap(), 0, "nothing left to do");
     }
 }

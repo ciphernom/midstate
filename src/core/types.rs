@@ -1190,9 +1190,9 @@ pub const COMMIT_WEIGHT_CAP_DEN: u128 = 4;
 /// # Reasoning
 /// A 1/4 cap still lets cheap work buy weight. A Commit's 2^24 credit is
 /// BLAKE3, while a block's work is the Walk: at mainnet difficulty (~1.05e8
-/// per block) two self-mined 24-bit Commits, milliseconds of CPU, fill the
-/// cap. An attacker who always does that out-weighs honest blocks that carry
-/// no Commits with 1/(2 + 1/4) = 44.4% of the hashpower, not a majority.
+/// per block) two self-mined 24-bit Commits, seconds on one CPU core, fill
+/// the cap. An attacker who always does that out-weighs honest blocks that
+/// carry no Commits with 1/(2 + 1/4) = 44.4% of the hashpower, not a majority.
 ///
 /// # Safety / Invariants
 /// - **Consensus-critical:** applied by `block_weight` from exactly this

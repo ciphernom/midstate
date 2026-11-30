@@ -94,6 +94,14 @@ When `--prune` is passed on the command line, it takes precedence over the value
 
 Pruning is safe from a consensus perspective because blocks older than `PRUNE_DEPTH` have their UTXO state fully represented in the rolling accumulator. However, pruned nodes cannot help new peers perform a full historical sync.
 
+The node checks once a minute whether there is anything to prune, and prunes in the background while it keeps running. Turning `--prune` on for a node that has the full history deletes it on the first pass.
+
+**What a pruned node can't do:**
+
+- **Serve old blocks.** Peers that ask it for blocks it no longer has get an empty reply, and sync from other nodes for a while.
+- **Answer wallets about old history.** `/filters`, `/scan` and `/batch` (and the same requests from browser wallets) refuse heights below the oldest block it keeps, with an error that starts with `pruned:`. `/state` reports that height as `history_from`. To restore a wallet with coins older than that, use an archival node.
+- **Follow a very deep reorg.** It can switch to a chain that forks from its own normally 840 or more blocks below its tip (about 14 hours of blocks): it rebuilds the state at the fork from a snapshot it keeps, and needs the 60 blocks below that snapshot too. A heavier chain that forks deeper than that is logged as an error, and the node stays on its own chain. If the network has really moved to the other chain, stop the node, delete `db` and `sync_state.bin` in its data directory, and start it again to sync from scratch.
+
 ### WOTS Address Reuse & Co-spending (Consolidation)
 
 WOTS addresses are strictly single-use. The protocol enforces this at the consensus level. 

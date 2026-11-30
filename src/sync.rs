@@ -216,26 +216,39 @@ impl Syncer {
     ///
     /// `peer_headers` covers [0, peer_height).  We compare against our local
     /// batches stored on disk.
+    ///
+    /// Heights a pruned node no longer has are skipped. If the chains already
+    /// differ at the oldest block it keeps (or the headers end below it), they
+    /// split somewhere it can't see: that is a [`BelowPrunedHistory`] error
+    /// rather than a fork point, since a fork point there could only be a
+    /// guess, and rebuilding the state at it is impossible anyway.
+    ///
+    /// [`BelowPrunedHistory`]: crate::storage::BelowPrunedHistory
     pub fn find_fork_point(
         &self,
         peer_headers: &[BatchHeader],
-        headers_start_height: u64, 
+        headers_start_height: u64,
         our_height: u64,
     ) -> Result<u64> {
         if our_height <= headers_start_height {
             return Ok(headers_start_height);
         }
         let compare_end = our_height.min(headers_start_height + peer_headers.len() as u64);
+        let floor = self.storage.history_floor();
+        let first = headers_start_height.max(floor);
+        if first >= compare_end && first > headers_start_height {
+            return Err(crate::storage::BelowPrunedHistory { height: compare_end, lowest: floor }.into());
+        }
 
         // Track expected parent to detect internal DB corruption
         let mut expected_parent = None;
-        if headers_start_height > 0 {
-            if let Ok(Some(prev)) = self.storage.load_batch(headers_start_height - 1) {
+        if first > 0 {
+            if let Ok(Some(prev)) = self.storage.load_batch(first - 1) {
                 expected_parent = Some(prev.extension.final_hash);
             }
         }
 
-        for h in headers_start_height..compare_end {
+        for h in first..compare_end {
             let idx = (h - headers_start_height) as usize;
             match self.storage.load_batch(h)? {
                 Some(our_batch) => {
@@ -250,6 +263,9 @@ impl Syncer {
 
                     let peer_hdr = &peer_headers[idx];
                     if our_batch.extension.final_hash != peer_hdr.extension.final_hash {
+                        if h == floor && h > headers_start_height {
+                            return Err(crate::storage::BelowPrunedHistory { height: h, lowest: floor }.into());
+                        }
                         tracing::info!("Fork detected at height {}", h);
                         return Ok(h);
                     }
@@ -321,14 +337,13 @@ pub(crate) struct SyncSession {
 }
 
 pub(crate) enum SyncPhase {
-    /// Downloading headers. If fast-forwarding, it holds the snapshot to verify against.
+    /// Downloading headers.
     /// `verifying` is true while a per-chunk PoW verification task is in flight;
     /// the stall monitor ignores the session in that case so queueing delays in
     /// the rayon pool don't trip a false timeout.
     Headers {
         accumulated: Vec<BatchHeader>,
         cursor: u64,
-        snapshot: Option<Box<State>>,
         verifying: bool,
     },
     VerifyingHeaders,
@@ -339,7 +354,6 @@ pub(crate) enum SyncPhase {
         candidate_state: State,
         cursor: u64,
         new_history: Vec<(u64, [u8; 32], Batch)>,
-        is_fast_forward: bool,
         /// Chunks requested from secondary peers that haven't been applied yet.
         /// (start_height, peer_id)
         in_flight: BTreeMap<u64, PeerId>,
@@ -356,7 +370,6 @@ pub(crate) enum SyncPhase {
     PipelinedRebuild {
         headers: Vec<BatchHeader>,
         fork_height: u64,
-        is_fast_forward: bool,
         buffered_batches: Vec<Batch>,
         in_flight: BTreeMap<u64, PeerId>,
     },
@@ -866,7 +879,6 @@ impl SyncManager {
             phase: SyncPhase::Headers {
                 accumulated: recovered_headers,
                 cursor: start_height,
-                snapshot: None,
                 verifying: false,
             },
             started_at: now,
@@ -958,7 +970,6 @@ impl SyncManager {
             phase: SyncPhase::Headers {
                 accumulated: headers,
                 cursor: new_start,
-                snapshot: None,
                 verifying: false,
             },
             started_at,
@@ -966,7 +977,7 @@ impl SyncManager {
         });
     }
 
-    pub fn set_pipelined_rebuild(&mut self, peer: PeerId, peer_height: u64, peer_depth: u128, headers: Vec<BatchHeader>, fork_height: u64, is_fast_forward: bool, buffered_batches: Vec<Batch>, in_flight: std::collections::BTreeMap<u64, PeerId>, started_at: Instant) {
+    pub fn set_pipelined_rebuild(&mut self, peer: PeerId, peer_height: u64, peer_depth: u128, headers: Vec<BatchHeader>, fork_height: u64, buffered_batches: Vec<Batch>, in_flight: std::collections::BTreeMap<u64, PeerId>, started_at: Instant) {
         self.session = Some(SyncSession {
             peer,
             peer_height,
@@ -974,7 +985,6 @@ impl SyncManager {
             phase: SyncPhase::PipelinedRebuild {
                 headers,
                 fork_height,
-                is_fast_forward,
                 buffered_batches,
                 in_flight,
             },
@@ -983,7 +993,7 @@ impl SyncManager {
         });
     }
 
-    pub fn set_batches_phase(&mut self, peer: PeerId, peer_height: u64, peer_depth: u128, headers: Vec<BatchHeader>, fork_height: u64, candidate_state: State, cursor: u64, new_history: Vec<(u64, [u8; 32], Batch)>, is_fast_forward: bool, in_flight: std::collections::BTreeMap<u64, PeerId>, prefetch_buffer: std::collections::BTreeMap<u64, Vec<Batch>>, started_at: Instant) {
+    pub fn set_batches_phase(&mut self, peer: PeerId, peer_height: u64, peer_depth: u128, headers: Vec<BatchHeader>, fork_height: u64, candidate_state: State, cursor: u64, new_history: Vec<(u64, [u8; 32], Batch)>, in_flight: std::collections::BTreeMap<u64, PeerId>, prefetch_buffer: std::collections::BTreeMap<u64, Vec<Batch>>, started_at: Instant) {
         self.session = Some(SyncSession {
             peer,
             peer_height,
@@ -994,7 +1004,6 @@ impl SyncManager {
                 candidate_state,
                 cursor,
                 new_history,
-                is_fast_forward,
                 in_flight,
                 prefetch_buffer,
             },
@@ -1269,28 +1278,13 @@ impl SyncManager {
         })
     }
 
-    /// For handle_sync_headers: extract phase info for the peer, take snapshot.
-    pub fn prepare_header_chunk(&mut self, from: PeerId) -> Option<(u64, u128, u64, Option<Box<State>>)> {
-        if let Some(s) = &mut self.session {
-            if s.peer == from {
-                if let SyncPhase::Headers { cursor, snapshot, .. } = &mut s.phase {
-                    let ph = s.peer_height;
-                    let pd = s.peer_depth;
-                    let c = *cursor;
-                    let snap = snapshot.take();
-                    return Some((ph, pd, c, snap));
-                }
-            }
-        }
-        None
-    }
-
-    /// Put snapshot back after use.
-    pub fn restore_header_snapshot(&mut self, snapshot: Option<Box<State>>) {
-        if let Some(s) = &mut self.session {
-            if let SyncPhase::Headers { snapshot: snap_ref, .. } = &mut s.phase {
-                *snap_ref = snapshot;
-            }
+    /// For handle_sync_headers: the peer's height and depth, and the cursor,
+    /// when the session is downloading headers from `from`.
+    pub fn prepare_header_chunk(&self, from: PeerId) -> Option<(u64, u128, u64)> {
+        let s = self.session.as_ref().filter(|s| s.peer == from)?;
+        match &s.phase {
+            SyncPhase::Headers { cursor, .. } => Some((s.peer_height, s.peer_depth, *cursor)),
+            _ => None,
         }
     }
 
@@ -1322,10 +1316,10 @@ impl SyncManager {
         self.saved.clear(data_dir);
     }
 
-    pub fn take_headers_for_verification(&mut self) -> Option<(Vec<BatchHeader>, Option<Box<State>>, PeerId, u64, u128, Instant)> {
+    pub fn take_headers_for_verification(&mut self) -> Option<(Vec<BatchHeader>, PeerId, u64, u128, Instant)> {
         if let Some(session) = self.session.take() {
-            if let SyncPhase::Headers { accumulated, snapshot, .. } = session.phase {
-                return Some((accumulated, snapshot, session.peer, session.peer_height, session.peer_depth, session.started_at));
+            if let SyncPhase::Headers { accumulated, .. } = session.phase {
+                return Some((accumulated, session.peer, session.peer_height, session.peer_depth, session.started_at));
             }
             // put back if not headers phase
             self.session = Some(session);

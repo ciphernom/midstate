@@ -70,10 +70,9 @@ struct Config {
     /// the explorer's SUPPLY tab and the /supply and /richlist endpoints.
     #[serde(default)]
     rich_list: bool,
-    /// Optional path to a wallet whose Pruning Licenses should be auto-registered
-    /// at node startup. Both held licenses (pruning exemption rights) and issued licenses
-    /// (storage audit obligations as the original Issuer) are registered.
-    /// Password must be supplied via the MIDSTATE_LICENSE_WALLET_PASSWORD environment variable.
+    /// Formerly: a wallet whose Pruning Licenses the node registered at
+    /// startup. No effect since the pruning-license P2P layer was switched
+    /// off (docs/design/pruning-licenses.md); still accepted, with a warning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     license_wallet_path: Option<PathBuf>,
 }
@@ -150,10 +149,6 @@ impl Config {
             # bytes per unspent coin and a one-time background pass over all
             # history, and needs an archival node (prune = false).
             # rich_list = false
-
-            # Optional: auto-register Pruning Licenses from a wallet at startup.
-            # Registers held ranges (for exemption when pruning) + issued ranges (audit obligations as the original Issuer).
-            # The password is never stored in the config; provide it via env var.
             "#;
         std::fs::write(path, default_contents)
             .with_context(|| format!("Failed to create default config: {}", path.display()))?;
@@ -238,10 +233,9 @@ enum Command {
         #[arg(long)]
         rich_list: bool,
 
-        /// Optional wallet to auto-register Pruning Licenses from at startup.
-        /// Registers both held licenses (pruning exemption) and issued licenses (audit obligations as Issuer).
-        /// Requires MIDSTATE_LICENSE_WALLET_PASSWORD in the environment.
-        #[arg(long)]
+        /// No effect (the pruning-license P2P layer is switched off; see
+        /// docs/design/pruning-licenses.md). Accepted so old scripts still run.
+        #[arg(long, hide = true)]
         license_wallet: Option<PathBuf>,
 
         /// Bonded PoW: a mining key file (`midstate bond-key new`). Templates
@@ -5942,13 +5936,14 @@ async fn wallet_list_licenses(path: &PathBuf) -> Result<()> {
         println!("  [{}] Commitment/Key: {}", i, hex::encode(key));
         println!("      Issuer:           {}", hex::encode(meta.issuer));
         println!("      Fixed Royalty Fee: {}", meta.fixed_royalty_fee);
-        println!("      Range (serving health): {} .. {}", meta.min_height, meta.max_height);
+        println!("      Range:            {} .. {}", meta.min_height, meta.max_height);
         println!("      Archival Weight:  {}", meta.archival_weight);
         println!("      PoAW Commitment:  {}", hex::encode(meta.poaw_commitment));
-        println!("      (Live P2P reputation for this license is maintained per-peer inside running nodes; see node startup logs + future RPC)");
         println!();
     }
 
+    println!("Nodes don't act on licenses at present: the P2P layer (audits, reputation) is switched off.");
+    println!("See docs/design/pruning-licenses.md.");
     println!("Use `wallet rekey-license` if you need to update the key to the real coin_id after reveal.");
     println!("(Remember: license *metadata* is a bearer asset — back up wallet.dat or the DataBurns independently of your seed phrase.)");
 
@@ -6720,44 +6715,14 @@ pub async fn run_node(
         }
     }
 
-    // --- Pruning License wallet auto-registration (startup wiring) ---
-    // If a license wallet is configured, register:
-    //   - Held ranges (for pruning exemption rights)
-    //   - Issued ranges (storage/audit obligations as the original Issuer in LicenseMetadata)
-    // This separation is critical for the Cap-and-Trade model: Pruners get exemption, Archivers keep the obligation.
-    let effective_license_wallet = license_wallet_cli.or_else(|| config.license_wallet_path.clone());
-    if let Some(wp) = effective_license_wallet {
-        match std::env::var("MIDSTATE_LICENSE_WALLET_PASSWORD") {
-            Ok(password) if !password.is_empty() => {
-                match Wallet::open(&wp, password.as_bytes()) {
-                    Ok(w) => {
-                        let ranges: Vec<_> = w.list_licenses().into_iter()
-                            .map(|(c, m)| (*c, m.min_height, m.max_height))
-                            .collect();
-                        if !ranges.is_empty() {
-                            node.register_my_licenses(ranges.clone());
-                            node.register_issued_licenses(ranges.clone()); // Archiver mode: this node is responsible for serving these as the original Issuer
-                            tracing::info!(
-                                "Registered {} pruning license range(s) from wallet {} (held for exemption + issued for audit obligations)",
-                                ranges.len(),
-                                wp.display()
-                            );
-                        } else {
-                            tracing::info!("License wallet {} opened but contains no pruning licenses", wp.display());
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!("Failed to open license wallet at {} for auto-registration: {}", wp.display(), e);
-                    }
-                }
-            }
-            _ => {
-                tracing::info!(
-                    "license_wallet configured ({}) but MIDSTATE_LICENSE_WALLET_PASSWORD env var not set; skipping auto-register of licenses",
-                    wp.display()
-                );
-            }
-        }
+    // The pruning-license P2P layer (challenges, reputation, the GetBatches
+    // exemption) is switched off: see docs/design/pruning-licenses.md. The
+    // option is still read so existing configs and scripts keep working.
+    if let Some(wp) = license_wallet_cli.or_else(|| config.license_wallet_path.clone()) {
+        tracing::warn!(
+            "license_wallet ({}) has no effect: the node no longer registers pruning licenses (see docs/design/pruning-licenses.md)",
+            wp.display()
+        );
     }
     
     let peer_id_str = node.local_peer_id().to_string();

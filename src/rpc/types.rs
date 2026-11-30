@@ -156,6 +156,11 @@ pub struct GetStateResponse {
     /// clients deserializing responses from older nodes (field absent) don't fail.
     #[serde(default)]
     pub is_syncing: bool,
+    /// The lowest block height this node still stores: 0 on an archival
+    /// node, its pruning floor on a pruned one. History below it (filters,
+    /// scans, blocks) must come from another node. `#[serde(default)]` as above.
+    #[serde(default)]
+    pub history_from: u64,
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub struct GetMssStateRequest {

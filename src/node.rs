@@ -1,4 +1,4 @@
-//! Node orchestrator. See chat.rs, sync.rs, mining.rs, license.rs for major subsystems.
+//! Node orchestrator. See chat.rs, sync.rs, mining.rs for major subsystems.
 //! (Refactored from god module in Phase 3/4.)
 use crate::core::*;
 // compute_address now reached via mining helpers or direct core::types when needed in node
@@ -27,7 +27,6 @@ pub use crate::chat::{
 };
 
 pub use crate::mining::{MinerToml, MiningConfig, MinedResult, MiningCoordinator};
-pub use crate::license::LicenseManager;
 
 use anyhow::{bail, Result};
 use libp2p::{request_response::ResponseChannel, PeerId, Multiaddr, identity::Keypair};
@@ -41,13 +40,21 @@ const STATE_CACHE_SIZE: usize = 200;
 /// post-restart reorgs deeper than the in-memory cache still have a
 /// nearby snapshot to replay from instead of rewinding to genesis.
 const SNAPSHOT_INTERVAL: u64 = 100;
+/// How long a peer that could not serve history from some height is passed
+/// over for syncs from at or below it (`Node::history_gaps`). An empty reply
+/// can also be a rate limit, so it is not remembered for long.
+const HISTORY_GAP_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+/// How long a peer whose chain forks below this pruned node's history is
+/// passed over for syncs (`Node::pruned_forks`), and how often the node
+/// says so. Finding it again costs a few header requests.
+const PRUNED_FORK_TTL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration; // Instant now primarily via license manager + other std uses qualify as needed
+use std::time::Duration;
 use tokio::sync::RwLock;
 use tokio::time;
 
@@ -69,9 +76,11 @@ const MAX_ORPHAN_BATCHES: usize = 32;
 const MAX_HEADER_REQS_PER_PEER: u32 = 200;
 const HEADER_REQ_WINDOW_SECS: u64 = 60;
 
-/// GetBatches requests are expensive (up to 8 MB each). Limit them separately.
-/// 500 per 60 seconds allows fast sync while still bounding worst-case CPU/disk load.
-const MAX_BATCH_REQS_PER_PEER: u32 = 1000;
+/// GetBatches requests are expensive (up to 8 MB each). Limit them separately:
+/// this many per `BATCH_REQ_WINDOW_SECS` per peer, which is what every peer
+/// without a pruning-license reputation was allowed while that layer ran
+/// (1000 scaled by its neutral 0.5 score; see docs/design/pruning-licenses.md).
+const MAX_BATCH_REQS_PER_PEER: u32 = 625;
 const BATCH_REQ_WINDOW_SECS: u64 = 60;
 
 /// Max transactions accepted from a single peer per rate-limit window.
@@ -160,7 +169,6 @@ pub struct Node {
     experimental: bool,
     metrics: Metrics,
     mining: MiningCoordinator,
-    license: LicenseManager,
     recent_headers: VecDeque<u64>,
     orphan_batches: HashMap<[u8; 32], Vec<Batch>>,
     orphan_order: VecDeque<[u8; 32]>,
@@ -169,6 +177,17 @@ pub struct Node {
     data_dir: PathBuf,
     /// Whether this node should automatically prune old block data.
     prune: bool,
+    /// Set while a background prune runs (`maybe_prune`), so two never overlap.
+    pruning: Arc<std::sync::atomic::AtomicBool>,
+    /// Peers that answered a sync request from some height with nothing,
+    /// though they claimed a longer chain: pruned nodes, most likely, which
+    /// look like any other peer from their `StateInfo`. Keyed by peer: the
+    /// highest such height and when it was seen (`HISTORY_GAP_TTL`).
+    history_gaps: HashMap<PeerId, (u64, std::time::Instant)>,
+    /// Peers whose chain forks from ours below the oldest block this pruned
+    /// node keeps, and when that was found (`PRUNED_FORK_TTL`). It can't
+    /// check or switch to such a chain, so it doesn't sync from them.
+    pruned_forks: HashMap<PeerId, std::time::Instant>,
     chain_history: VecDeque<(u64, [u8; 32])>,
     finality: crate::core::finality::FinalityEstimator,
     cached_safe_depth: u64,
@@ -300,7 +319,6 @@ pub enum NodeCommand {
         candidate_state: Box<State>,
         cursor: u64,
         new_history: Vec<(u64, [u8; 32], Batch)>,
-        is_fast_forward: bool,
         is_valid: bool,
         error_msg: String,
         session_started_at: std::time::Instant,
@@ -312,9 +330,11 @@ pub enum NodeCommand {
         fork_height: u64,
         candidate_state: Option<Box<State>>,
         headers: Vec<BatchHeader>,
-        is_fast_forward: bool,
         is_valid: bool,
         is_local_corruption: bool,
+        /// The peer's chain forks from ours below the history this pruned
+        /// node keeps (`BelowPrunedHistory`): not corruption.
+        below_history: bool,
         session_started_at: std::time::Instant,
     },
     BroadcastLightPush(crate::network::light_protocol::LightNotification),
@@ -668,50 +688,6 @@ impl NodeHandle {
             .map_err(|e| anyhow::anyhow!("Node is overloaded: {}", e))?;
         Ok(())
     }
-    /// Advertise that this node currently holds one or more Pruning Licenses.
-    /// Uses the existing ephemeral chat system (with its built-in PoW and rate limiting)
-    /// so other nodes can discover archival capacity for diversity/reputation scoring.
-    ///
-    /// This is the recommended way to signal license holdings in Phase 3 instead of
-    /// a dedicated protocol message.
-    pub fn advertise_pruning_licenses(&self, license_commitments: &[[u8; 32]]) -> Result<()> {
-        if license_commitments.is_empty() {
-            return Ok(());
-        }
-
-        // Use valid dictionary indices (example: "I have data")
-        let words = vec![80, 49, 204];
-
-        for chunk in license_commitments.chunks(crate::chat::MAX_CHAT_ATTACHMENTS) {
-            let attachments: Vec<ChatAttachment> = chunk
-                .iter()
-                .map(|c| ChatAttachment::Commitment(*c))
-                .collect();
-
-            self.send_chat(words.clone(), None, attachments)?;
-        }
-        Ok(())
-    }
-
-    // register_my_licenses / register_issued_licenses and challenge logic are inlined for visibility.
-    // my_license_ranges = licenses this node holds (exemption rights for pruning).
-    // my_issued_license_ranges = licenses this node issued (storage audit obligations as the original Issuer).
-    // Challenges target Issuers; exemption checks use advertised holdings + Issuer reputation.
-
-    /// Periodically send LicenseChallenge messages to a sample of peers who have
-    /// advertised Pruning Licenses. This is the core of the MMR Gossip Challenges
-    /// retrievability mechanism.
-    // send_periodic_license_challenges logic is inlined in the interval tick arm above
-    // to avoid visibility issues between Node and NodeHandle.
-    
-    /// Returns a reliability score [0.0, 1.0] for a peer based on their license reputation.
-    /// The real computation lives on the internal Node (using license_reputations updated
-    /// by MMR Gossip Challenge responses). This Handle version returns a safe neutral prior
-    /// for external callers until a command-channel query or cached snapshot is added.
-    pub fn get_license_reliability(&self, _peer: PeerId) -> f32 {
-        0.5
-    }
-
     pub fn scan_addresses(&self, addresses: &[[u8; 32]], start: u64, end: u64) -> Result<Vec<ScannedCoin>> {
         let store = &self.storage.batches; 
         // Wallets watch hundreds of addresses (thousands, with plans): look
@@ -1847,7 +1823,6 @@ pub async fn new(
         };
 
         let mining = MiningCoordinator::new(mining_threads, mining_seed, data_dir.clone());
-        let license = LicenseManager::new();
 
         // Load or generate libp2p keypair
         // We now persist the identity for ALL nodes using a data directory.
@@ -1936,7 +1911,6 @@ pub async fn new(
             experimental: false,
             metrics: Metrics::new(),
             mining,
-            license,
             recent_headers,
             orphan_batches: HashMap::new(),
             orphan_order: VecDeque::new(),
@@ -1948,6 +1922,9 @@ pub async fn new(
             },
             data_dir,
             prune,
+            pruning: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            history_gaps: HashMap::new(),
+            pruned_forks: HashMap::new(),
             chain_history: VecDeque::new(),
             finality: crate::core::finality::FinalityEstimator::new(2, 8),
             cached_safe_depth: crate::core::finality::FinalityEstimator::new(2, 8).calculate_safe_depth(1e-6),
@@ -2006,12 +1983,6 @@ pub async fn new(
         })
     }
 
-    /// Register the license ranges this node *holds* (from its operator wallet).
-    /// These give pruning exemption rights (the node can safely drop historical data without
-    /// being punished by peers for GetBatches failures, as long as the license Issuer remains reputable).
-    pub fn register_my_licenses(&mut self, ranges: Vec<([u8; 32], u64, u64)>) {
-        self.license.register_my_licenses(ranges);
-    }
 
     /// True for messages belonging to subsystems that are not safe to expose by
     /// default.
@@ -2094,119 +2065,6 @@ pub async fn new(
         }
     }
 
-    /// Register licenses this node has *issued* as an Archiver (the 'issuer' field in LicenseMetadata).
-    /// These define permanent storage/audit obligations under the Cap-and-Trade model.
-    /// Even after selling the UTXOs, this node must continue serving the ranges or the licenses
-    /// it issued will lose reputation on the secondary market (hurting future royalty revenue).
-    pub fn register_issued_licenses(&mut self, ranges: Vec<([u8; 32], u64, u64)>) {
-        self.license.register_issued_licenses(ranges);
-    }
-
-    /// Hook for post-download cryptographic verification of license challenge responses.
-    ///
-    /// When a batch is successfully retrieved and stored (via sync, GetBatches, or gossip),
-    /// call this with the height and its final_hash. If the hash matches a DataHash claim
-    /// previously received from a peer in response to one of our LicenseChallenges, we
-    /// increment alpha for that peer's reputation on the corresponding license commitment.
-    ///
-    /// This provides the strong "we actually got the data they promised" signal (beyond
-    /// just the quick DataHash liveness reply). The lighter-weight alpha++ on DataHash
-    /// receipt (with pending match) gives fast feedback; this hook strengthens it.
-    pub fn credit_license_reputation_on_data_verified(&mut self, height: u64, batch: &Batch) {
-        // This is the *real* verification point that closes the "any DataHash reply = free alpha" exploit.
-        // We only credit (or slash) peers after we have downloaded the actual batch data and
-        // confirmed it cryptographically matches what they previously claimed in their DataHash reply.
-        //
-        // SECURITY FIX: We must recompute the exact proof the responder sent:
-        //   blake3( original_salt_we_sent || serialized tx data )
-        // Then compare against the claimed DataHash they sent earlier.
-        if let Some(claims) = self.license.pending_data_verifications.remove(&height) {
-            for (peer, commitment, claimed_hash) in claims {
-                // Look up the original salt we sent in the LicenseChallenge to this peer for this exact (commitment, height)
-                let original_salt = if let Some((salt, _)) = self.license.pending_license_challenges.get(&(peer, commitment, height)) {
-                    *salt
-                } else {
-                    // No record of the challenge we sent — can't verify fairly. Drop the claim.
-                    continue;
-                };
-
-                // Recompute the proof exactly as the responder did
-                let mut hasher = blake3::Hasher::new();
-                hasher.update(&original_salt);
-                for tx in &batch.transactions {
-                    if let Ok(tx_bytes) = bincode::serialize(tx) {
-                        hasher.update(&tx_bytes);
-                    }
-                }
-                let expected_proof = *hasher.finalize().as_bytes();
-
-                let entry = self.license.license_reputations
-                    .entry(peer)
-                    .or_default()
-                    .entry(commitment)
-                    .or_insert((1, 1));
-
-                if claimed_hash == expected_proof {
-                    // Strong confirmation: they had the data and told the truth.
-                    entry.0 = entry.0.saturating_add(5);
-                    tracing::info!(
-                        "Strong license reputation boost for {} on license {} (alpha += 5) — data verified at height {}",
-                        peer, hex::encode(&commitment[..6]), height
-                    );
-                } else {
-                    // They lied or sent garbage. Severe penalty (beta += 50).
-                    entry.1 = entry.1.saturating_add(50);
-                    tracing::warn!(
-                        "SEVERE license reputation slash for {} on license {} (beta += 50) — lied about data at height {}",
-                        peer, hex::encode(&commitment[..6]), height
-                    );
-                }
-
-                // Clean up the pending challenge record now that we've verified (or slashed)
-                self.license.pending_license_challenges.remove(&(peer, commitment, height));
-            }
-        }
-    }
-
-    /// Returns a reliability score in [0.0, 1.0] for a peer based on its license_reputations
-    /// (Bayesian alpha / (alpha + beta) with weak prior, averaged over the licenses it has
-    /// advertised). Used to scale GetBatches quotas and prioritize responsive archival peers.
-    pub fn get_license_reliability(&self, peer: PeerId) -> f32 {
-        if let Some(per_license) = self.license.license_reputations.get(&peer) {
-            if per_license.is_empty() {
-                return 0.5;
-            }
-            let (sum_alpha, sum_beta): (u32, u32) = per_license
-                .values()
-                .fold((0u32, 0u32), |(a, b), &(aa, bb)| (a + aa, b + bb));
-            // Weak Beta(1,1) prior + observed counts
-            let total = (sum_alpha + sum_beta) as f32 + 2.0;
-            let score = (sum_alpha as f32 + 1.0) / total;
-
-            // Security hardening: peers with extremely poor reliability (< 0.2) are
-            // effectively filtered out by returning a near-zero score.
-            if score < 0.2 {
-                return 0.05;
-            }
-
-            // Under the Cap-and-Trade model, a peer's effective reliability for exemption
-            // purposes is also influenced by the reputation of the *Issuers* of licenses they hold.
-            // If this peer advertises licenses from Issuers we have audited poorly, slightly
-            // discount their score (encourages Pruners to buy from high-quality Archivers).
-            let holds_any = self.license.advertised_licenses.contains_key(&peer);
-            if holds_any && !self.license.my_issued_license_ranges.is_empty() {
-                // Conservative: if we ourselves are a reputable Issuer, peers holding
-                // "our" licenses get a small reliability uplift in our local view.
-                // More sophisticated cross-Issuer scoring can be added later.
-                return (score * 0.9 + 0.1).min(0.95);
-            }
-
-            score
-        } else {
-            0.5
-        }
-    }
-
 /// Validate a user-submitted transaction from a light client, then forward
 /// it to the command channel. Updates the peer's Bayesian reputation based
 /// on the validation outcome.
@@ -2251,13 +2109,39 @@ async fn submit_light_transaction(
 }
 
 
+/// A sync session's fork-point search and state rebuild are done
+/// (`NodeCommand::FinishStateRebuild`, ignoring any other command).
+async fn finish_state_rebuild(&mut self, rebuilt: NodeCommand) {
+    let NodeCommand::FinishStateRebuild {
+        peer, fork_height, candidate_state, headers, is_valid, is_local_corruption, below_history, session_started_at,
+    } = rebuilt else { return };
+    if !self.sync.is_session(peer, session_started_at) {
+        // Its session ended while the rebuild ran. Taking the result
+        // would hand a stale fork point and headers to whichever
+        // session runs now; a corrupt database will show up again
+        // in that session's own rebuild.
+        tracing::debug!("Ignoring a state rebuild for a sync session with {} that has ended", peer);
+    } else if below_history {
+        // Not corruption, and not the peer's fault: this node pruned the
+        // blocks it would need. Rolling back to a snapshot, as for
+        // corruption, would gain nothing.
+        self.note_pruned_fork(peer);
+        self.abort_sync_session("the peer's chain forks below our pruned history");
+    } else if is_local_corruption {
+        tracing::error!("Local database corruption detected during state rebuild. Initiating self-healing rollback...");
+        self.self_heal_rollback(fork_height).await;
+        self.abort_sync_session("local corruption, rolled back");
+    } else if let Err(e) = self.process_state_rebuild(peer, fork_height, candidate_state, headers, is_valid).await {
+        tracing::warn!("Failed to process state rebuild: {}", e);
+    }
+}
+
 async fn process_state_rebuild(
     &mut self,
     peer: PeerId,
     fork_height: u64,
     candidate_state: Option<Box<State>>,
     headers: Vec<BatchHeader>,
-    is_fast_forward: bool,
     is_valid: bool,
 ) -> Result<()> {
     if !is_valid {
@@ -2269,8 +2153,7 @@ async fn process_state_rebuild(
 
     // The peer may advertise a different cumulative depth for
     // an identical chain. Do not request blocks we already have.
-    if !is_fast_forward
-        && candidate_state.is_some()
+    if candidate_state.is_some()
         && fork_height == self.state.height
     {
         let same_tip = headers.last().map_or(false, |h| {
@@ -2320,7 +2203,7 @@ async fn process_state_rebuild(
     
     // FIX: Only trigger deep-fork step-back if the fork point is actually behind our local tip.
     // If fork_height == self.state.height, it is a perfect linear extension, not a deep fork!
-    if fork_height == headers_start_height && headers_start_height > 0 && fork_height < self.state.height && !is_fast_forward {
+    if fork_height == headers_start_height && headers_start_height > 0 && fork_height < self.state.height {
         let session = match self.sync.take_session() {
             Some(s) if s.peer == peer => s,
             other => {
@@ -2330,12 +2213,18 @@ async fn process_state_rebuild(
                 return Ok(());
             }
         };
-        
-        // Adaptive step-back
+
+        // Adaptive step-back, down to the oldest block we still have.
         let distance_from_tip = self.state.height.saturating_sub(headers_start_height);
         let step_back = if distance_from_tip < 360 { 360 } else { crate::network::MAX_GETHEADERS_COUNT };
-        let new_start = headers_start_height.saturating_sub(step_back);
-        
+        let new_start = headers_start_height.saturating_sub(step_back).max(self.lowest_header_start());
+        if new_start >= headers_start_height {
+            self.sync.set_session(session);
+            self.note_pruned_fork(peer);
+            self.abort_sync_session("the peer's chain forks below our pruned history");
+            return Ok(());
+        }
+
         tracing::warn!(
             "Fork is deeper than downloaded headers ({}). Stepping back to {} to find the exact fork point.", 
             headers_start_height, new_start
@@ -2386,7 +2275,7 @@ async fn process_state_rebuild(
             };
             in_flight.insert(fork_height, peer);
 
-            self.sync.set_pipelined_rebuild(peer, session.peer_height, session.peer_depth, headers, fork_height, is_fast_forward, existing_buffer, in_flight, session.started_at);
+            self.sync.set_pipelined_rebuild(peer, session.peer_height, session.peer_depth, headers, fork_height, existing_buffer, in_flight, session.started_at);
         }
 
         Some(state) => {
@@ -2403,22 +2292,22 @@ async fn process_state_rebuild(
             };
 
             let mut is_instant = false;
-            let (buffered, stored_headers, stored_fork_height, stored_is_fast_forward, in_flight, peer_height, peer_depth, started_at) = match session.phase {
-                SyncPhase::PipelinedRebuild { 
-                    buffered_batches, headers: ph_headers, fork_height: ph_fh, is_fast_forward: ph_ff, in_flight
+            let (buffered, stored_headers, stored_fork_height, in_flight, peer_height, peer_depth, started_at) = match session.phase {
+                SyncPhase::PipelinedRebuild {
+                    buffered_batches, headers: ph_headers, fork_height: ph_fh, in_flight
                 } => {
-                    (buffered_batches, ph_headers, ph_fh, ph_ff, in_flight, session.peer_height, session.peer_depth, session.started_at)
+                    (buffered_batches, ph_headers, ph_fh, in_flight, session.peer_height, session.peer_depth, session.started_at)
                 }
                 SyncPhase::VerifyingHeaders => {
                     is_instant = true;
-                    (Vec::new(), headers, fork_height, is_fast_forward, std::collections::BTreeMap::new(), session.peer_height, session.peer_depth, session.started_at)
+                    (Vec::new(), headers, fork_height, std::collections::BTreeMap::new(), session.peer_height, session.peer_depth, session.started_at)
                 }
                 _ => return Ok(()),
             };
 
             tracing::info!("Pipeline: state ready at height {}. {} buffered batch(es).", stored_fork_height, buffered.len());
 
-            self.sync.set_batches_phase(peer, peer_height, peer_depth, stored_headers, stored_fork_height, *state, stored_fork_height, Vec::new(), stored_is_fast_forward, in_flight, std::collections::BTreeMap::new(), started_at);
+            self.sync.set_batches_phase(peer, peer_height, peer_depth, stored_headers, stored_fork_height, *state, stored_fork_height, Vec::new(), in_flight, std::collections::BTreeMap::new(), started_at);
 
             if is_instant {
                 let count = (peer_height - stored_fork_height).min(MAX_GETBATCHES_COUNT);
@@ -2449,7 +2338,6 @@ async fn process_verified_batches_chunk(
         candidate_state: Box<State>,
         current_cursor: u64,
         mut new_history: Vec<(u64, [u8; 32], Batch)>,
-        is_fast_forward: bool,
         is_valid: bool,
         error_msg: String,
         session_started_at: std::time::Instant,
@@ -2461,7 +2349,7 @@ async fn process_verified_batches_chunk(
         // re-arm it for its own, long-gone peer: "Failed to dial the requested
         // peer", abort, and a restart, several times an hour while syncing.
         if !self.sync.is_session(from, session_started_at) {
-            return self.keep_orphaned_batches(from, candidate_state, new_history, is_fast_forward, is_valid, error_msg).await;
+            return self.keep_orphaned_batches(from, candidate_state, new_history, is_valid, error_msg).await;
         }
 
         // Remove the VerifyingBatches placeholder the spawn set and extract lookahead state.
@@ -2525,7 +2413,7 @@ async fn process_verified_batches_chunk(
         if new_history.len() >= 500 && candidate_state.depth > self.state.depth {
             tracing::info!("Checkpointing sync: Flushing {} batches to disk to free RAM...", new_history.len());
             let history_to_flush = std::mem::take(&mut new_history);
-            self.perform_reorg(*candidate_state.clone(), history_to_flush, is_fast_forward).await?;
+            self.perform_reorg(*candidate_state.clone(), history_to_flush).await?;
             self.sync.note_progress();
         }
 
@@ -2542,7 +2430,7 @@ async fn process_verified_batches_chunk(
             }
             
             // Re-arm the session back into the Batches phase
-            self.sync.set_batches_phase(from, peer_height, peer_depth, headers, fork_height, *candidate_state, current_cursor, new_history, is_fast_forward, in_flight, prefetch_buffer, session_started_at);
+            self.sync.set_batches_phase(from, peer_height, peer_depth, headers, fork_height, *candidate_state, current_cursor, new_history, in_flight, prefetch_buffer, session_started_at);
             
             // Now that we are back in the Batches phase and cursor is advanced:
             self.fire_batch_lookahead();
@@ -2561,7 +2449,7 @@ async fn process_verified_batches_chunk(
                 self.state.height, candidate_state.height,
                 self.state.depth, candidate_state.depth
             );
-            self.perform_reorg(*candidate_state, new_history, is_fast_forward).await?; 
+            self.perform_reorg(*candidate_state, new_history).await?;
             self.try_apply_orphans().await;
         } else {
             tracing::info!(
@@ -2602,7 +2490,6 @@ async fn process_verified_batches_chunk(
         from: PeerId,
         candidate_state: Box<State>,
         new_history: Vec<(u64, [u8; 32], Batch)>,
-        is_fast_forward: bool,
         is_valid: bool,
         error_msg: String,
     ) -> Result<()> {
@@ -2647,7 +2534,7 @@ async fn process_verified_batches_chunk(
             "Keeping blocks {}..{}, checked after their sync session ended",
             first_height, last_height
         );
-        self.perform_reorg(*candidate_state, new_history, is_fast_forward).await?;
+        self.perform_reorg(*candidate_state, new_history).await?;
         self.sync.note_progress();
         self.try_apply_orphans().await;
         // No session is running. Find the next peer that's ahead now rather
@@ -2679,10 +2566,16 @@ async fn handle_light_request(
                     "required_pow": self.mempool.required_commit_pow(),
                     "timestamp": state.timestamp,
                     "header_hash": hex::encode(state.header_hash),
+                    // The lowest height this node has blocks for (0 unless pruned).
+                    "history_from": self.storage.history_floor(),
                 }))
             }
 
             LightRequest::GetBlock { height } => {
+                let floor = self.storage.history_floor();
+                if height < floor {
+                    return LightResponse::error(crate::storage::pruned_request_error(height, floor));
+                }
                  let store = self.storage.batches.clone();
                 
                 let result = tokio::task::spawn_blocking(move || {
@@ -2716,6 +2609,13 @@ async fn handle_light_request(
             }
 
             LightRequest::GetFilters { start_height, end_height } => {
+                // Below a pruned floor every entry would be an "undecidable"
+                // placeholder, each sending the wallet back for a block this
+                // node doesn't have: say so once instead, so it asks elsewhere.
+                let floor = self.storage.history_floor();
+                if start_height < floor {
+                    return LightResponse::error(crate::storage::pruned_request_error(start_height, floor));
+                }
                 let end = end_height
                     .min(self.state.height)
                     .min(start_height.saturating_add(1000));
@@ -3184,14 +3084,10 @@ async fn handle_light_request(
         words: Vec<u8>,
         attachments: Vec<ChatAttachment>,
     ) {
-        // Drop pure system license protocol messages before they pollute user chat history
-        // or get pushed to light clients (browser wallets).
-        let is_license_system_msg = attachments.iter().any(|a| {
-            matches!(a, ChatAttachment::LicenseChallenge { .. } | ChatAttachment::DataHash(_))
-        });
-        if is_license_system_msg {
-            // The reputation/response logic for these messages is handled in the
-            // Message::ChatV2 arm of handle_message before this call.
+        // A license challenge from an older node: protocol traffic of the
+        // switched-off pruning-license layer, nothing for a user to read, so
+        // it isn't kept, relayed, or pushed to light clients.
+        if attachments.iter().any(|a| matches!(a, ChatAttachment::LicenseChallenge { .. })) {
             return;
         }
 
@@ -3347,6 +3243,10 @@ pub fn create_handle(&self) -> (NodeHandle, tokio::sync::mpsc::Receiver<NodeComm
         let mut stem_flush_interval = time::interval(Duration::from_secs(5));
         const TARGET_OUTBOUND_PEERS: usize = 8;
         let mut health_check_interval = time::interval(Duration::from_secs(600)); // Every 10 mins
+        // Pruning has its own timer: tying it to the health check, and to
+        // that tick landing on a height divisible by 100, ran it about once
+        // every 1,000 blocks at random.
+        let mut prune_interval = time::interval(Duration::from_secs(60));
 
         // Flush the address book to disk every 5 minutes. Cheap (one write txn,
         // one blob) and it is what allows a restarted node to rejoin without
@@ -3410,9 +3310,9 @@ pub fn create_handle(&self) -> (NodeHandle, tokio::sync::mpsc::Receiver<NodeComm
             }
         };
 
-        // Phase 3: Periodic MMR Gossip Challenges for license retrievability (every 5 minutes)
-        let mut license_challenge_interval = time::interval(Duration::from_secs(300));
-        license_challenge_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Expired subnet bans are dropped every 5 minutes.
+        let mut ban_cleanup_interval = time::interval(Duration::from_secs(300));
+        ban_cleanup_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         
         // Create a single shared HTTP client with a strict timeout to prevent 
         // socket leaks if a mining pool server hangs or responds slowly.
@@ -3492,17 +3392,16 @@ pub fn create_handle(&self) -> (NodeHandle, tokio::sync::mpsc::Receiver<NodeComm
                     }
                  }
                 
+                _ = prune_interval.tick() => {
+                    self.maybe_prune();
+                }
+
                 _ = health_check_interval.tick() => {
                     // Periodic O(1) health check to ensure we aren't desynced/corrupted
                     if !self.sync.in_progress && self.state.height > 0 {
                         match self.perform_health_check().await {
                             Ok(true) => {
                                 tracing::debug!("Periodic state health check passed.");
-
-                                // Periodic tail pruning (lightweight)
-                                if self.prune && self.state.height % 100 == 0 {
-                                    let _ = self.storage.prune_old_data(self.state.height);
-                                }
                             }
                             Ok(false) => {
                                 tracing::error!("CRITICAL: Node state is sick/corrupted. Initiating self-healing sequence...");
@@ -3514,9 +3413,6 @@ pub fn create_handle(&self) -> (NodeHandle, tokio::sync::mpsc::Receiver<NodeComm
                                 tracing::error!("Health check execution failed: {}", e);
                             }
                         }
-
-                        // Phase 3: (advertising of our own licenses happens via the dedicated
-                        // license_challenge_interval or can be triggered manually)
                     }
                 }
                 
@@ -3639,146 +3535,12 @@ pub fn create_handle(&self) -> (NodeHandle, tokio::sync::mpsc::Receiver<NodeComm
                     }
                 }
 
-                _ = license_challenge_interval.tick() => {
-                    // Periodic cleanup for pending MMR challenge verifications.
-                    // Pruners will never download old heights, so we must evict stale entries
-                    // to prevent unbounded memory growth in pending_data_verifications.
-                    let current_height = self.state.height;
-                    let prune_threshold = current_height.saturating_sub(200_000); // generous window
-                    self.license.pending_data_verifications.retain(|h, _| *h >= prune_threshold);
-
-                    // Also clean very old pending challenges we sent (to avoid leaking salt records)
-                    self.license.pending_license_challenges.retain(|(_, _, h), (_, sent_at)| {
-                        *h >= prune_threshold || sent_at.elapsed().as_secs() < 300
-                    });
-
+                _ = ban_cleanup_interval.tick() => {
                     // Cleanup expired subnet bans (prevents memory leak from rotating attackers)
                     const BAN_DURATION_SECS: u64 = 3600;
                     self.network.banned_subnets.retain(|_, &mut ban_time| {
                         ban_time.elapsed().as_secs() < BAN_DURATION_SECS
                     });
-
-                    // Phase 3: MMR Gossip Challenges for the Cap-and-Trade model.
-                    // Primary goal: audit the *Issuers* (original Archivers) who created the licenses.
-                    // Secondary: liveness checks on current holders (for exemption validity).
-                    //
-                    // In the intended model, challenges for a commitment should be routed toward
-                    // the peer(s) known to be the Issuer recorded in that license's metadata.
-                    // For now we challenge advertisers of licenses while the response side (below)
-                    // and exemption logic enforce the correct economic separation.
-
-                    if !self.license.advertised_licenses.is_empty() {
-                        for (peer, licenses) in &self.license.advertised_licenses {
-                            if licenses.is_empty() { continue; }
-                            let (commitment, _weight) = &licenses[rand::random::<usize>() % licenses.len()];
-
-                            // FIX: Do not hammer Pruners with challenges.
-                            // Only challenge peers that have demonstrated Archiver behavior
-                            // (positive or neutral reliability on this license).
-                            // Pure Pruners (who hold exemptions but deleted the data) should not be penalized.
-                            let reliability = self.get_license_reliability(*peer);
-                            // Very low reliability peers are likely Pruners exercising their exemption.
-                            // We stop auditing them to avoid unfairly destroying their score.
-                            if reliability < 0.25 {
-                                continue;
-                            }
-
-                            // Bound by actual chain tip (previous fix)
-                            let max_h = self.state.height.saturating_sub(1);
-                            if max_h == 0 { continue; }
-                            let height = rand::random::<u64>() % max_h;
-                            
-                            let salt: [u8; 32] = rand::random();
-
-                            self.license.pending_license_challenges.insert(
-                                (*peer, *commitment, height),
-                                (salt, std::time::Instant::now()),
-                            );
-
-                            let words = vec![80, 49, 205];
-                            let attachment = ChatAttachment::LicenseChallenge { commitment: *commitment, height, salt };
-                            let msg = Message::ChatV2 {
-                                sender: "system".to_string(),
-                                timestamp: std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .unwrap()
-                                    .as_secs(),
-                                nonce: rand::random(),
-                                reply_to: None,
-                                words,
-                                attachments: vec![attachment],
-                            };
-                            self.network.send(*peer, msg);
-
-                            tracing::debug!(
-                                "Sent MMR Gossip Challenge to {} for height {} (license {})",
-                                peer, height, hex::encode(&commitment[..6])
-                            );
-                        }
-                    }
-
-                    // If we have issued licenses ourselves, we can also proactively audit
-                    // any peers currently advertising those specific commitments (helps surface
-                    // bad holders of our issued licenses).
-                    if !self.license.my_issued_license_ranges.is_empty() && !self.license.advertised_licenses.is_empty() {
-                        for (commitment, _, _) in &self.license.my_issued_license_ranges {
-                            for (peer, adv_licenses) in &self.license.advertised_licenses {
-                                if adv_licenses.iter().any(|(c, _)| c == commitment) {
-                                    // Send an extra targeted challenge for one of our issued commitments
-                                    let max_h = self.state.height.saturating_sub(1);
-                                    if max_h == 0 { continue; }
-                                    let height = rand::random::<u64>() % max_h;
-                                    let salt: [u8; 32] = rand::random();
-
-                                    self.license.pending_license_challenges.insert(
-                                        (*peer, *commitment, height),
-                                        (salt, std::time::Instant::now()),
-                                    );
-
-                                    let attachment = ChatAttachment::LicenseChallenge { commitment: *commitment, height, salt };
-                                    let msg = Message::ChatV2 {
-                                        sender: "system".to_string(),
-                                        timestamp: std::time::SystemTime::now()
-                                            .duration_since(std::time::UNIX_EPOCH)
-                                            .unwrap()
-                                            .as_secs(),
-                                        nonce: rand::random(),
-                                        reply_to: None,
-                                        words: vec![80, 49, 205],
-                                        attachments: vec![attachment],
-                                    };
-                                    self.network.send(*peer, msg);
-                                }
-                            }
-                        }
-                    }
-
-                    // Timeout cleanup for pending challenges (penalize with beta)
-                    let now = std::time::Instant::now();
-                    let mut timed_out = vec![];
-                    for (key, (_salt, sent_at)) in &self.license.pending_license_challenges {
-                        if now.duration_since(*sent_at).as_secs() > 60 {
-                            timed_out.push(*key);
-                        }
-                    }
-                    for key in timed_out {
-                        if let Some((peer, commitment, _h)) = {
-                            let (p, c, h) = key; Some((p, c, h))
-                        } {
-                            self.license.pending_license_challenges.remove(&key);
-                            if let Some(rep) = self.license.license_reputations
-                                .entry(peer)
-                                .or_default()
-                                .get_mut(&commitment)
-                            {
-                                // Mild penalty for failing to respond to a challenge we sent.
-                                // 2 points is small enough to tolerate occasional packet loss / temporary
-                                // downtime but still provides a signal that the peer is not reliably serving
-                                // the licensed archival range.
-                                rep.1 = rep.1.saturating_add(2); // beta += 2
-                            }
-                        }
-                    }
                 }
                 
                 _ = ui_interval.tick() => {
@@ -4038,25 +3800,13 @@ pub fn create_handle(&self) -> (NodeHandle, tokio::sync::mpsc::Receiver<NodeComm
                                 tracing::warn!("Failed to process headers chunk: {}", e);
                             }
                         }
-                        NodeCommand::FinishSyncBatchesChunk { peer, headers, fork_height, candidate_state, cursor, new_history, is_fast_forward, is_valid, error_msg, session_started_at, peer_height, peer_depth } => {
-                            if let Err(e) = self.process_verified_batches_chunk(peer, headers, fork_height, candidate_state, cursor, new_history, is_fast_forward, is_valid, error_msg, session_started_at, peer_height, peer_depth).await {
+                        NodeCommand::FinishSyncBatchesChunk { peer, headers, fork_height, candidate_state, cursor, new_history, is_valid, error_msg, session_started_at, peer_height, peer_depth } => {
+                            if let Err(e) = self.process_verified_batches_chunk(peer, headers, fork_height, candidate_state, cursor, new_history, is_valid, error_msg, session_started_at, peer_height, peer_depth).await {
                                 tracing::warn!("Error processing verified batches chunk: {}", e);
                             }
                         }
-                        NodeCommand::FinishStateRebuild { peer, fork_height, candidate_state, headers, is_fast_forward, is_valid, is_local_corruption, session_started_at } => {
-                            if !self.sync.is_session(peer, session_started_at) {
-                                // Its session ended while the rebuild ran. Taking the result
-                                // would hand a stale fork point and headers to whichever
-                                // session runs now; a corrupt database will show up again
-                                // in that session's own rebuild.
-                                tracing::debug!("Ignoring a state rebuild for a sync session with {} that has ended", peer);
-                            } else if is_local_corruption {
-                                tracing::error!("Local database corruption detected during state rebuild. Initiating self-healing rollback...");
-                                self.self_heal_rollback(fork_height).await;
-                                self.abort_sync_session("local corruption, rolled back");
-                            } else if let Err(e) = self.process_state_rebuild(peer, fork_height, candidate_state, headers, is_fast_forward, is_valid).await {
-                                tracing::warn!("Failed to process state rebuild: {}", e);
-                            }
+                        rebuilt @ NodeCommand::FinishStateRebuild { .. } => {
+                            self.finish_state_rebuild(rebuilt).await;
                         }
                         NodeCommand::BroadcastLightPush(notif) => {
                             self.network.broadcast_light_push(&notif);
@@ -4464,35 +4214,14 @@ if is_valid && !self.known_pex_addrs.contains_key(&addr_str) {
             }
             Message::GetBatches { start_height, count } => {
                 let now = std::time::Instant::now();
-
-                // Cap-and-Trade exemption check:
-                // If this peer has advertised that they hold a Pruning License from a reputable Issuer,
-                // they are allowed to prune (not serve very old data) without being heavily rate-limited
-                // or punished for it. This is the "Pruner shield".
-                let has_exemption_license = self.license.advertised_licenses.contains_key(&from);
-                let reliability = self.get_license_reliability(from);
-
-                let base_reliability = if has_exemption_license && reliability > 0.25 {
-                    // Licensed pruner with decent Issuer-backed reputation gets much more leniency
-                    // on historical GetBatches requests.
-                    0.85
-                } else {
-                    reliability
-                };
-
-                let effective_limit = (MAX_BATCH_REQS_PER_PEER as f32 * (0.25 + 0.75 * base_reliability)).max(5.0) as u32;
-
                 let entry = self.peer_batch_req_counts.entry(from).or_insert((0, now));
                 if now.duration_since(entry.1).as_secs() >= BATCH_REQ_WINDOW_SECS {
                     *entry = (0, now);
                 }
                 entry.0 += 1;
 
-                if entry.0 > effective_limit {
-                    tracing::debug!(
-                        "Rate-limiting batch requests from peer {} (reliability {:.2}, has_exemption_license={}, limit {})",
-                        from, reliability, has_exemption_license, effective_limit
-                    );
+                if entry.0 > MAX_BATCH_REQS_PER_PEER {
+                    tracing::debug!("Rate-limiting batch requests from peer {}", from);
                     self.send_response(channel, Message::Batches { start_height, batches: vec![] });
                     return Ok(());
                 }
@@ -4897,239 +4626,14 @@ if is_valid && !self.known_pex_addrs.contains_key(&addr_str) {
                     return Ok(());
                 }
 
-                // Phase 3: Handle license system messages (advertisements + challenges + responses)
-                // *before* calling ingest, so they never pollute user chat history or light clients.
-                let has_license_ad = attachments.iter().any(|a| matches!(a, ChatAttachment::Commitment(_)));
-                let has_challenge = attachments.iter().any(|a| matches!(a, ChatAttachment::LicenseChallenge { .. }));
-                let has_data_response = attachments.iter().any(|a| matches!(a, ChatAttachment::DataHash(_)));
-
-                if has_license_ad || has_challenge || has_data_response {
-                    // Do the internal reputation/response processing here
-                    // (the blocks below will be moved/adapted)
-
-                    // For now, we still want the old logic to run for advertisements.
-                    // The response and reputation logic for challenges is handled in the blocks after this.
-                }
-
-                // Only ingest "user" chats into history / light clients
-                if !has_license_ad && !has_challenge && !has_data_response {
-                    self.ingest_chat_inbound(
-                        from, sender, timestamp, nonce, reply_to, words, attachments.clone(),
-                    ).await;
-                } else {
-                    // Still do rate limiting / seen checks for system messages
-                    if !self.mark_chat_seen(nonce) {
-                        return Ok(());
-                    }
-                }
-
-                if has_license_ad {
-                    tracing::info!(
-                        "Peer {} announced pruning license(s) via ephemeral chat",
-                        from
-                    );
-
-                    // Record the advertised licenses for future challenging.
-                    let commitments: Vec<([u8; 32], u64)> = attachments
-                        .iter()
-                        .filter_map(|a| {
-                            if let ChatAttachment::Commitment(c) = a {
-                                // For now assume weight 1; real weight should come with the ad
-                                Some((*c, 1u64))
-                            } else {
-                                None
-                            }
-                        })
-                        .collect();
-
-                    if !commitments.is_empty() {
-                        self.license.advertised_licenses.insert(from, commitments);
-                    }
-                }
-
-                // Proper (exploit-resistant) reputation update for MMR Gossip Challenges.
-                // We NO LONGER give immediate alpha++ on any DataHash reply.
-                // Instead we record the peer's *claim* and only award reputation (or slash)
-                // later when we actually download + cryptographically validate the batch data.
-                let has_data_response = attachments.iter().any(|a| matches!(a, ChatAttachment::DataHash(_)));
-                if has_data_response {
-                    let now = std::time::Instant::now();
-
-                    // Collect all DataHash claims in this message
-                    let claimed_hashes: Vec<[u8; 32]> = attachments
-                        .iter()
-                        .filter_map(|a| {
-                            if let ChatAttachment::DataHash(h) = a {
-                                Some(*h)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect();
-
-                    if !claimed_hashes.is_empty() {
-                        // Find pending challenges from this peer (we may have sent multiple)
-                        let mut to_remove = vec![];
-                        for (key, (_salt, sent_at)) in &self.license.pending_license_challenges {
-                            if key.0 == from && now.duration_since(*sent_at).as_secs() < 90 {
-                                to_remove.push(*key);
-                            }
-                        }
-
-                        for key in to_remove {
-                            let (peer, commitment, height) = key;
-
-                            // Capture the original salt we sent in the challenge (needed for proof recompute)
-                            let original_salt = if let Some((salt, _)) = self.license.pending_license_challenges.remove(&key) {
-                                salt
-                            } else {
-                                continue;
-                            };
-
-                            // SECURITY + UX FIX: Challenge verification deadlock.
-                            // If we (the challenger) already have this block locally (e.g. we are a synced Archiver auditing another),
-                            // verify the proof *immediately* using the salt + tx data. No need to wait for a future download.
-                            if let Ok(Some(batch)) = self.storage.load_batch(height) {
-                                let mut hasher = blake3::Hasher::new();
-                                hasher.update(&original_salt);
-                                for tx in &batch.transactions {
-                                    if let Ok(tx_bytes) = bincode::serialize(tx) {
-                                        hasher.update(&tx_bytes);
-                                    }
-                                }
-                                let expected_proof = *hasher.finalize().as_bytes();
-
-                                let mut verified = false;
-                                for &claimed in &claimed_hashes {
-                                    if claimed == expected_proof {
-                                        // Strong confirmation — they had the real data
-                                        let entry = self.license.license_reputations
-                                            .entry(peer)
-                                            .or_default()
-                                            .entry(commitment)
-                                            .or_insert((1, 1));
-                                        entry.0 = entry.0.saturating_add(5);
-                                        tracing::info!(
-                                            "Immediate strong alpha reward (+5) for {} on license {} at height {} (data proof verified locally)",
-                                            peer, hex::encode(&commitment[..6]), height
-                                        );
-                                        verified = true;
-                                        break;
-                                    }
-                                }
-                                if !verified {
-                                    // They lied about having the data
-                                    let entry = self.license.license_reputations
-                                        .entry(peer)
-                                        .or_default()
-                                        .entry(commitment)
-                                        .or_insert((1, 1));
-                                    entry.1 = entry.1.saturating_add(50);
-                                    tracing::warn!(
-                                        "Immediate severe beta slash (+50) for {} on license {} at height {} (lied about data proof)",
-                                        peer, hex::encode(&commitment[..6]), height
-                                    );
-                                }
-                            } else {
-                                // We do not have the block. This is a Pruner doing a liveness check on an Archiver.
-                                // Record for later verification when we eventually sync this height.
-                                // Give a small liveness reward only (they responded promptly).
-                                for claimed in &claimed_hashes {
-                                    self.license.pending_data_verifications
-                                        .entry(height)
-                                        .or_default()
-                                        .push((peer, commitment, *claimed));
-                                }
-
-                                let entry = self.license.license_reputations
-                                    .entry(peer)
-                                    .or_default()
-                                    .entry(commitment)
-                                    .or_insert((1, 1));
-                                entry.0 = entry.0.saturating_add(1); // small liveness alpha
-
-                                tracing::debug!(
-                                    "Small liveness alpha (+1) for {} on license {} at height {} (no local data to verify yet — recorded for later)",
-                                    peer, hex::encode(&commitment[..6]), height
-                                );
-                            }
-                        }
-                    }
-                }
-
-                if has_challenge {
-                    tracing::info!(
-                        "Peer {} sent license challenge(s) via chat",
-                        from
-                    );
-
-                    // Response side of MMR Gossip Challenges
-                    for att in &attachments {
-                        if let ChatAttachment::LicenseChallenge { commitment, height, salt } = att {
-                            // Check coverage under the new Cap-and-Trade separation:
-                            // - my_license_ranges: licenses we currently *hold* (exemption side)
-                            // - my_issued_license_ranges: licenses we *issued* as the original Archiver (audit obligation)
-                            // We must respond if we are the Issuer for the challenged range, even if we no longer hold the UTXO.
-                            let covers_held = self.license.my_license_ranges.iter().any(|(c, min_h, max_h)| {
-                                *c == *commitment && *height >= *min_h && *height <= *max_h
-                            });
-                            let covers_issued = self.license.my_issued_license_ranges.iter().any(|(c, min_h, max_h)| {
-                                *c == *commitment && *height >= *min_h && *height <= *max_h
-                            });
-                            let covers = covers_held || covers_issued;
-
-                            if covers {
-                                // Try to load the historical data
-                                match self.storage.load_batch(*height) {
-                                    Ok(Some(batch)) => {
-                                        // SECURITY FIX: Header-only archiver exploit.
-                                        // Previously responded with only batch.extension.final_hash.
-                                        // An attacker could delete all transaction data and still pass audits.
-                                        // Now we force them to read the full tx payload + the challenge salt.
-                                        let mut hasher = blake3::Hasher::new();
-                                        hasher.update(salt);
-                                        for tx in &batch.transactions {
-                                            if let Ok(tx_bytes) = bincode::serialize(tx) {
-                                                hasher.update(&tx_bytes);
-                                            }
-                                        }
-                                        let data_proof = *hasher.finalize().as_bytes();
-                                        let response_att = ChatAttachment::DataHash(data_proof);
-
-                                        // For our own response as Archiver, we don't need the deferred verification path here.
-                                        // The salted proof was already sent in the DataHash response above.
-                                        let _ = &batch; // silence unused if needed in this scope
-
-                                        let response_words = vec![80, 49, 206]; // "response"
-
-                                        let _ = self.network.send(from, Message::ChatV2 {
-                                            sender: "archiver".to_string(),
-                                            timestamp: std::time::SystemTime::now()
-                                                .duration_since(std::time::UNIX_EPOCH)
-                                                .unwrap()
-                                                .as_secs(),
-                                            nonce: rand::random(),
-                                            reply_to: Some(nonce),
-                                            words: response_words,
-                                            attachments: vec![response_att],
-                                        });
-
-                                        tracing::debug!(
-                                            "Responded to license challenge from {} for commitment {} height {} (as holder or Issuer)",
-                                            from, hex::encode(&commitment[..6]), height
-                                        );
-                                    }
-                                    _ => {
-                                        tracing::debug!(
-                                            "Received challenge for height {} but do not have the data",
-                                            height
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                // Every attachment is user content, `Commitment` and `DataHash`
+                // included: they used to be taken for pruning-license messages and
+                // the chat dropped. That layer is switched off (see
+                // docs/design/pruning-licenses.md); the license challenges older
+                // nodes may still send are dropped in `ingest_chat_inbound`.
+                self.ingest_chat_inbound(
+                    from, sender, timestamp, nonce, reply_to, words, attachments,
+                ).await;
             }
         }
         Ok(())
@@ -5137,7 +4641,117 @@ if is_valid && !self.known_pex_addrs.contains_key(&addr_str) {
 
     // ── Non-blocking sync state machine ─────────────────────────────────
 
+/// Records that `peer` had no blocks from `height` (see `history_gaps`).
+fn note_history_gap(&mut self, peer: PeerId, height: u64) {
+    let now = std::time::Instant::now();
+    let entry = self.history_gaps.entry(peer).or_insert((height, now));
+    if entry.1.elapsed() >= HISTORY_GAP_TTL || height > entry.0 {
+        entry.0 = height;
+    }
+    entry.1 = now;
+    self.history_gaps.retain(|_, (_, at)| at.elapsed() < HISTORY_GAP_TTL);
+}
+
+/// Whether `peer` recently had nothing from `height` or above it.
+fn peer_lacks_history(&self, peer: PeerId, height: u64) -> bool {
+    matches!(self.history_gaps.get(&peer), Some(&(gap, at)) if height <= gap && at.elapsed() < HISTORY_GAP_TTL)
+}
+
+/// The lowest height a header download can start from. Its first header has
+/// to name a block we have as its parent, and the timestamps of the first
+/// headers are checked against the `DIFFICULTY_LOOKBACK` blocks below them
+/// (`validate_timestamp`): with some of those pruned, the check would use
+/// too few, by a stricter rule than consensus, and could refuse a valid
+/// chain and ban the honest peer that sent it. So on a pruned node, that
+/// many blocks above its oldest one; on an archival node, genesis.
+fn lowest_header_start(&self) -> u64 {
+    match self.storage.history_floor() {
+        0 => 0,
+        floor => floor.saturating_add(crate::core::DIFFICULTY_LOOKBACK),
+    }
+}
+
+/// Records that `peer`'s chain forks from ours below the history this pruned
+/// node keeps (see `pruned_forks`), and says so once per peer and TTL.
+///
+/// Neither side is shown wrong by it, so the peer isn't punished. If the
+/// network has moved to that chain, this node is stuck on the old one until
+/// its operator resyncs it, and the log is how they find out.
+fn note_pruned_fork(&mut self, peer: PeerId) {
+    let now = std::time::Instant::now();
+    let known = matches!(self.pruned_forks.get(&peer), Some(at) if at.elapsed() < PRUNED_FORK_TTL);
+    self.pruned_forks.insert(peer, now);
+    self.pruned_forks.retain(|_, at| at.elapsed() < PRUNED_FORK_TTL);
+    if !known {
+        tracing::error!(
+            "Peer {} has a chain that forks from ours below height {}, the oldest block this pruned node keeps \
+             ({} such peer(s) this hour). Without the older blocks this node can't check the work that chain \
+             claims, or switch to it. If the network has moved to it, this node is stuck on the old chain: stop \
+             it, delete `db` and `sync_state.bin` in its data directory, and start it again to sync from scratch.",
+            peer, self.storage.history_floor(), self.pruned_forks.len()
+        );
+    }
+}
+
+/// Whether `peer`'s chain was recently found to fork below our history.
+fn peer_forks_below_history(&self, peer: PeerId) -> bool {
+    matches!(self.pruned_forks.get(&peer), Some(at) if at.elapsed() < PRUNED_FORK_TTL)
+}
+
+/// Starts a background prune when this node prunes, none is running, and
+/// blocks below the floor (`PRUNE_DEPTH` under the tip) are still stored.
+///
+/// Off the event loop: a prune reads and deletes blocks, and the first one
+/// after a long sync covers most of the chain (in chunks; see
+/// `BatchStore::prune_tail`). Not while a sync session may still rebuild
+/// state from disk (before its batches phase): the fork point it finds can
+/// sit anywhere in the stored range. Once it has its candidate state, the
+/// blocks below the floor are not needed: a reorg skips abandoned blocks it
+/// no longer has, and a batch check that finds a timestamp it needs pruned
+/// stops the session (`handle_sync_batches`).
+fn maybe_prune(&mut self) {
+    if !self.prune || self.pruning.load(Ordering::Acquire) {
+        return;
+    }
+    if let Some(session) = self.sync.session.as_ref() {
+        if !matches!(session.phase, SyncPhase::Batches { .. } | SyncPhase::VerifyingBatches { .. }) {
+            return;
+        }
+    }
+    let height = self.state.height;
+    let Some(floor) = height.checked_sub(crate::core::PRUNE_DEPTH) else { return };
+    if self.storage.history_floor() >= floor {
+        return;
+    }
+    // Cleared when the prune ends, a panic included: left set, no prune
+    // would ever run again.
+    struct Running(Arc<AtomicBool>);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    self.pruning.store(true, Ordering::Release);
+    let running = Running(self.pruning.clone());
+    let storage = self.storage.clone();
+    tokio::task::spawn_blocking(move || {
+        let _running = running;
+        match storage.prune_old_data(height) {
+            Ok(0) => {}
+            Ok(n) => tracing::info!("Pruned {n} old blocks; keeping heights {floor} and up"),
+            Err(e) => tracing::warn!("Pruning failed (will retry): {e}"),
+        }
+    });
+}
+
 fn start_sync_session(&mut self, peer: PeerId, peer_height: u64, peer_depth: u128, force_start: Option<u64>) {
+        // Its chain forks below what we keep: a session would only find that
+        // again (`note_pruned_fork`).
+        if self.peer_forks_below_history(peer) {
+            tracing::debug!("Not syncing from {}: its chain forks below our pruned history", peer);
+            self.sync.in_progress = false;
+            return;
+        }
         self.cancel_mining();
 
         let (mut recovered_headers, mut recovered_cursor) = self.sync.load_backup(&self.data_dir, peer_height);
@@ -5155,14 +4769,29 @@ fn start_sync_session(&mut self, peer: PeerId, peer_height: u64, peer_depth: u12
         // --------------------------------------------------------------------
 
         // Prefer: explicit override > recovered_cursor > last known cursor > 360-block lookback.
-        let start_height = force_start.unwrap_or_else(|| {
+        let mut start_height = force_start.unwrap_or_else(|| {
             recovered_cursor.unwrap_or_else(|| self.fresh_sync_start(peer_height))
         });
+        // Headers from lower down couldn't be linked to our chain on a pruned
+        // node. (Saved headers resume where they end, and are checked against
+        // what we have as a whole.)
+        if recovered_headers.is_empty() {
+            start_height = start_height.max(self.lowest_header_start());
+        }
         // --------------------------------------------------------------------
         
         // Prevent zero-header sync traps
         if peer_height <= start_height {
             tracing::debug!("Peer height {} is <= our sync cursor {}, ignoring.", peer_height, start_height);
+            self.sync.in_progress = false;
+            self.trigger_mining();
+            return;
+        }
+        // A peer that recently had nothing from this height (pruned, most
+        // likely) would only send nothing again; another peer's StateInfo
+        // will start the session.
+        if self.peer_lacks_history(peer, start_height) {
+            tracing::debug!("Not syncing from {} at {}: it had no blocks from there recently (pruned?)", peer, start_height);
             self.sync.in_progress = false;
             self.trigger_mining();
             return;
@@ -5181,13 +4810,13 @@ fn start_sync_session(&mut self, peer: PeerId, peer_height: u64, peer_depth: u12
 
     /// Where a session with no saved headers to resume starts: the last sync
     /// cursor if it's recent, else 360 blocks below our tip (or the peer's,
-    /// for a peer on a shorter fork).
+    /// for a peer on a shorter fork). Never below `lowest_header_start`.
     fn fresh_sync_start(&self, peer_height: u64) -> u64 {
         let effective_height = self.state.height.min(peer_height);
         let base_start = self.sync.last_sync_cursor
             .filter(|&c| c > effective_height.saturating_sub(360) && c <= effective_height)
             .unwrap_or_else(|| effective_height.saturating_sub(360));
-        base_start.min(effective_height)
+        base_start.min(effective_height).max(self.lowest_header_start())
     }
 
     /// How many headers to ask for from `start` toward `end`. Inside the
@@ -5399,7 +5028,7 @@ pub async fn handle_sync_headers(&mut self, from: PeerId, reply_start: u64, head
         }
 
         // Extract state from the session — only accept headers from the sync peer
-        let (peer_height, peer_depth, cursor, snapshot) = match self.sync.prepare_header_chunk(from) {
+        let (peer_height, peer_depth, cursor) = match self.sync.prepare_header_chunk(from) {
             Some(info) => info,
             None => return Ok(()),
         };
@@ -5407,6 +5036,12 @@ pub async fn handle_sync_headers(&mut self, from: PeerId, reply_start: u64, head
         if headers.is_empty() {
             // The saved headers stay: one peer with nothing to send (a rate
             // limit, a reorg to a shorter chain) says nothing about them.
+            // It does say something about the peer, if it claimed blocks past
+            // the cursor: it cannot serve from here, probably because it
+            // pruned them. Sync from someone else for a while.
+            if cursor < peer_height {
+                self.note_history_gap(from, cursor);
+            }
             self.abort_sync_session("peer sent empty headers");
             return Ok(());
         }
@@ -5437,10 +5072,24 @@ pub async fn handle_sync_headers(&mut self, from: PeerId, reply_start: u64, head
 
                 if is_deep_fork {
                     // Adaptive step-back: if we just started near the tip, step back by 360.
-                    // If we are already deep, take the maximum 5000-block leap.
+                    // If we are already deep, take the maximum 5000-block leap. Never
+                    // below the oldest block we have, which there'd be nothing to
+                    // link to (and up to it, for headers that started below it).
                     let distance_from_tip = self.state.height.saturating_sub(start_h);
                     let step_back = if distance_from_tip < 360 { 360 } else { crate::network::MAX_GETHEADERS_COUNT };
-                    let new_start = start_h.saturating_sub(step_back);
+                    let lowest = self.lowest_header_start();
+                    let new_start = if start_h < lowest { lowest } else { start_h.saturating_sub(step_back).max(lowest) };
+                    if new_start == start_h {
+                        // The peer's chain doesn't continue our oldest block: the
+                        // chains split below it.
+                        self.note_pruned_fork(from);
+                        self.abort_sync_session("the peer's chain forks below our pruned history");
+                        return Ok(());
+                    }
+                    if new_start >= peer_height {
+                        self.abort_sync_session("the peer has no blocks above our oldest one");
+                        return Ok(());
+                    }
 
                     tracing::warn!(
                         "Early fork detection: peer's header at {} doesn't link to our chain. Stepping back to {} before PoW verification.", 
@@ -5449,7 +5098,6 @@ pub async fn handle_sync_headers(&mut self, from: PeerId, reply_start: u64, head
 
                     // Discard any forward headers, start fresh from new_start
                     self.sync.restart_headers_with_step_back(from, peer_height, peer_depth, Vec::new(), new_start, std::time::Instant::now());
-                    self.sync.restore_header_snapshot(snapshot);
 
                     let count = self.header_request_count(new_start, peer_height);
                     self.network.send(from, Message::GetHeaders { start_height: new_start, count });
@@ -5475,7 +5123,7 @@ pub async fn handle_sync_headers(&mut self, from: PeerId, reply_start: u64, head
                     // completes clears it, so headers left on a dead branch don't
                     // outlive the chain moving on.
                     let fresh = self.fresh_sync_start(peer_height);
-                    if snapshot.is_none() && fresh < peer_height && self.sync.note_fresh_restart() {
+                    if fresh < peer_height && self.sync.note_fresh_restart() {
                         let started_at = self.sync.session_started_at().unwrap_or_else(std::time::Instant::now);
                         tracing::warn!(
                             "Peer {}'s headers at {} don't continue the ones we have. Syncing from it without them, from height {}.",
@@ -5487,18 +5135,11 @@ pub async fn handle_sync_headers(&mut self, from: PeerId, reply_start: u64, head
                         return Ok(());
                     }
                     tracing::warn!("Header chunk at {} does not link to previously accumulated headers. Aborting sync.", start_h);
-                    if snapshot.is_some() {
-                        self.sync.clear_backup(&self.data_dir);
-                        self.sync.set_last_sync_cursor(None);
-                    }
                     self.abort_sync_session("sync_state.bin fork mismatch");
                     return Ok(());
                 }
             }
         }
-
-        // Put the snapshot back for the next iteration
-        self.sync.restore_header_snapshot(snapshot);
 
         let chunk_size = headers.len();
         let end_h = cursor + chunk_size as u64 - 1;
@@ -5659,7 +5300,7 @@ pub async fn handle_sync_headers(&mut self, from: PeerId, reply_start: u64, head
         }
 
         // All headers received — take ownership of the session data
-        let (all_headers, snapshot, peer, peer_height, peer_depth, started_at) = match self.sync.take_headers_for_verification() {
+        let (all_headers, peer, peer_height, peer_depth, started_at) = match self.sync.take_headers_for_verification() {
             Some(t) => t,
             None => return Ok(()),
         };
@@ -5705,9 +5346,6 @@ pub async fn handle_sync_headers(&mut self, from: PeerId, reply_start: u64, head
                 for h in lookback_start..start_h {
                     if let Ok(Some(batch)) = storage.load_batch(h) {
                         recent_headers_vec.push(batch.timestamp);
-                    } else if let Some(snap) = &snapshot {
-                        // Fallback for fast-forward sync gaps
-                        recent_headers_vec.push(snap.timestamp);
                     }
                 }
             }
@@ -5742,80 +5380,86 @@ pub async fn handle_sync_headers(&mut self, from: PeerId, reply_start: u64, head
 
             let mut fork_height = 0;
             let mut candidate_state = None;
-            let mut is_fast_forward = false;
             let mut is_local_corruption = false;
+            let mut below_history = false;
+            // A pruned node lacking the blocks for this fork isn't corrupt.
+            let mut failed = |what: &str, e: anyhow::Error| match e.downcast_ref::<crate::storage::BelowPrunedHistory>() {
+                Some(p) => {
+                    tracing::debug!("{}: {}", what, p);
+                    below_history = true;
+                }
+                None => {
+                    tracing::error!("{}: {}", what, e);
+                    is_local_corruption = true;
+                }
+            };
 
             // 3. BACKGROUND FORK POINT & STATE REBUILD
             if is_valid {
-                if let Some(snap) = &snapshot {
-                    if all_headers.is_empty() || all_headers[0].prev_midstate != snap.midstate || all_headers[0].prev_header_hash != snap.header_hash {
-                        tracing::warn!("Snapshot midstate mismatch! Peer sent fraudulent snapshot. Aborting sync.");
-                        is_valid = false;
-                    } else if all_headers.len() < crate::core::PRUNE_DEPTH as usize {
-                        tracing::warn!("Fast-forward rejected: only {} headers on top of snapshot", all_headers.len());
-                        is_valid = false;
-                    } else {
-                        fork_height = snap.height;
-                        candidate_state = Some(snap.clone());
-                        is_fast_forward = true;
-                    }
-                } else {
-                    let syncer = crate::sync::Syncer::new(storage.clone());
-                    let headers_start_height = all_headers.first().map(|h| h.height).unwrap_or(0);
-                    
-                    // Offload disk I/O to a background thread
-                    // This prevents the Tokio network layer from freezing while searching the disk!
-                    let all_headers_clone = all_headers.clone();
-                    let fork_res = tokio::task::spawn_blocking(move || {
-                        syncer.find_fork_point(&all_headers_clone, headers_start_height, current_height)
-                    }).await.unwrap();
+                let syncer = crate::sync::Syncer::new(storage.clone());
+                let headers_start_height = all_headers.first().map(|h| h.height).unwrap_or(0);
 
-                    match fork_res {
-                        Ok(fh) => {
-                            // Nakamoto Consensus dictates the heaviest chain always wins
-                            // We do not bound reorgs by safe_depth, otherwise we cause permanent network splits.
-                            fork_height = fh;
-                            if fh == 0 {
-                                candidate_state = Some(Box::new(State::genesis().0));
-                            } else if fh <= current_height {
-                                if let Some(s) = state_cache.iter().find(|(h, _)| *h == fh).map(|(_, s)| s.clone()) {
-                                    candidate_state = Some(Box::new(s));
-                                } else {
-                                    tracing::info!("Cache miss at height {}, starting background state rebuild...", fh);
-                                    
-                                    // Pipelined Rebuild Start Command
-                                    let _ = tx.send(NodeCommand::FinishStateRebuild {
-                                        peer: from,
-                                        fork_height: fh,
-                                        candidate_state: None,
-                                        headers: all_headers.clone(),
-                                        is_fast_forward: false,
-                                        is_valid: true,
-                                        is_local_corruption: false,
-                                        session_started_at: started_at,
-                                    }).await;
+                // Offload disk I/O to a background thread
+                // This prevents the Tokio network layer from freezing while searching the disk!
+                let all_headers_clone = all_headers.clone();
+                let fork_res = tokio::task::spawn_blocking(move || {
+                    syncer.find_fork_point(&all_headers_clone, headers_start_height, current_height)
+                }).await.unwrap();
 
-                                    let cache_start = state_cache.iter()
-                                        .filter(|(h, _)| *h <= fh)
-                                        .max_by_key(|(h, _)| *h)
-                                        .map(|(h, s)| (*h, s.clone()));
-                                    match rebuild_state_from_disk(storage.clone(), fh, cache_start).await {
-                                        Ok(s) => candidate_state = Some(Box::new(s)),
-                                        Err(e) => {
-                                            tracing::error!("Background state rebuild failed: {}", e);
-                                            is_local_corruption = true;
+                match fork_res {
+                    Ok(fh) => {
+                        // Nakamoto Consensus dictates the heaviest chain always wins
+                        // We do not bound reorgs by safe_depth, otherwise we cause permanent network splits.
+                        fork_height = fh;
+                        if fh == 0 {
+                            candidate_state = Some(Box::new(State::genesis().0));
+                        } else if fh <= current_height {
+                            if let Some(s) = state_cache.iter().find(|(h, _)| *h == fh).map(|(_, s)| s.clone()) {
+                                candidate_state = Some(Box::new(s));
+                            } else {
+                                let cache_start = state_cache.iter()
+                                    .filter(|(h, _)| *h <= fh)
+                                    .max_by_key(|(h, _)| *h)
+                                    .map(|(h, s)| (*h, s.clone()));
+                                // Where the rebuild starts, before asking the peer for
+                                // any blocks: a pruned node may have nowhere to start.
+                                let start_storage = storage.clone();
+                                let start = tokio::task::spawn_blocking(move || rebuild_start(&start_storage, fh, cache_start))
+                                    .await
+                                    .unwrap_or_else(|e| Err(anyhow::anyhow!("State rebuild task panicked: {}", e)));
+                                match start {
+                                    Err(e) => failed("Background state rebuild failed", e),
+                                    Ok(start) => {
+                                        tracing::info!("Cache miss at height {}, starting background state rebuild...", fh);
+
+                                        // Pipelined Rebuild Start Command
+                                        let _ = tx.send(NodeCommand::FinishStateRebuild {
+                                            peer: from,
+                                            fork_height: fh,
+                                            candidate_state: None,
+                                            headers: all_headers.clone(),
+                                            is_valid: true,
+                                            is_local_corruption: false,
+                                            below_history: false,
+                                            session_started_at: started_at,
+                                        }).await;
+
+                                        let replay_storage = storage.clone();
+                                        let rebuilt = tokio::task::spawn_blocking(move || replay_from(&replay_storage, start, fh))
+                                            .await
+                                            .unwrap_or_else(|e| Err(anyhow::anyhow!("State rebuild task panicked: {}", e)));
+                                        match rebuilt {
+                                            Ok(s) => candidate_state = Some(Box::new(s)),
+                                            Err(e) => failed("Background state rebuild failed", e),
                                         }
                                     }
                                 }
-                            } else {
-                                candidate_state = Some(Box::new(current_state));
                             }
-                        }
-                        Err(e) => {
-                            tracing::error!("Failed to find fork point: {}", e);
-                            is_local_corruption = true;
+                        } else {
+                            candidate_state = Some(Box::new(current_state));
                         }
                     }
+                    Err(e) => failed("Failed to find fork point", e),
                 }
             }
 
@@ -5824,9 +5468,9 @@ pub async fn handle_sync_headers(&mut self, from: PeerId, reply_start: u64, head
                 fork_height,
                 candidate_state,
                 headers: all_headers,
-                is_fast_forward,
                 is_valid,
                 is_local_corruption,
+                below_history,
                 session_started_at: started_at,
             }).await;
         });
@@ -5840,6 +5484,15 @@ pub async fn handle_sync_headers(&mut self, from: PeerId, reply_start: u64, head
 
     async fn handle_sync_batches(&mut self, from: PeerId, batches: Vec<Batch>) -> Result<()> {
         if batches.is_empty() {
+            // As for empty headers: the peer has nothing from where we asked.
+            let asked_from = self.sync.session.as_ref().filter(|s| s.peer == from).and_then(|s| match &s.phase {
+                SyncPhase::Batches { cursor, .. } => Some(*cursor),
+                SyncPhase::PipelinedRebuild { fork_height, .. } => Some(*fork_height),
+                _ => None,
+            });
+            if let Some(start) = asked_from {
+                self.note_history_gap(from, start);
+            }
             self.abort_sync_session("peer sent empty batches");
             return Ok(());
         }
@@ -5861,9 +5514,9 @@ pub async fn handle_sync_headers(&mut self, from: PeerId, reply_start: u64, head
         let session_peer_depth = session.peer_depth;
         let session_started_at = session.started_at;
 
-        let (headers, fork_height, candidate_state, cursor, new_history, is_fast_forward, in_flight, prefetch_buffer) = match session.phase {
-            SyncPhase::Batches { headers, fork_height, candidate_state, cursor, new_history, is_fast_forward, in_flight, prefetch_buffer } => {
-                (headers, fork_height, candidate_state, cursor, new_history, is_fast_forward, in_flight, prefetch_buffer)
+        let (headers, fork_height, candidate_state, cursor, new_history, in_flight, prefetch_buffer) = match session.phase {
+            SyncPhase::Batches { headers, fork_height, candidate_state, cursor, new_history, in_flight, prefetch_buffer } => {
+                (headers, fork_height, candidate_state, cursor, new_history, in_flight, prefetch_buffer)
             }
             _ => {
                 // Wrong phase — put it back untouched
@@ -5899,8 +5552,13 @@ pub async fn handle_sync_headers(&mut self, from: PeerId, reply_start: u64, head
                 continue;
             }
 
-            // 3. Fallback for fast-forward gaps: use the snapshot's timestamp
-            recent_ts.push_back(candidate_state.timestamp);
+            // 3. Neither: we pruned it. Checking the next blocks' timestamps
+            // without it could refuse a valid chain or pass an invalid one, so
+            // stop. Only a floor that rose during the session gets here: a fork
+            // point the rebuild accepts has the window stored
+            // (`lowest_header_start`).
+            self.sync.abandon_in_flight(&in_flight);
+            return Err(crate::storage::BelowPrunedHistory { height: h, lowest: self.storage.history_floor() }.into());
         }
 
                 let tx = self.cmd_tx.as_ref()
@@ -6169,7 +5827,6 @@ pub async fn handle_sync_headers(&mut self, from: PeerId, reply_start: u64, head
                 candidate_state: Box::new(candidate_state),
                 cursor,
                 new_history,
-                is_fast_forward,
                 is_valid,
                 error_msg,
                 session_started_at,
@@ -6568,12 +6225,23 @@ pub async fn handle_sync_headers(&mut self, from: PeerId, reply_start: u64, head
     // ── New find_fork_point method ────────────────────────────────
     /// Find the height where our chain and the alternative chain diverge
     /// by comparing batches side-by-side.
+    ///
+    /// Heights below a pruned node's floor are skipped; chains that already
+    /// differ at its oldest block fork below it (`BelowPrunedHistory`), as in
+    /// `Syncer::find_fork_point`.
     fn find_fork_point(&self, alternative_batches: &[Batch], alt_start_height: u64) -> Result<u64> {
+        let floor = self.storage.history_floor();
         for (i, alt_batch) in alternative_batches.iter().enumerate() {
             let height = alt_start_height + i as u64;
+            if height < floor {
+                continue;
+            }
             match self.storage.load_batch(height)? {
                 Some(our_batch) => {
                     if our_batch.extension.final_hash != alt_batch.extension.final_hash {
+                        if height == floor && height > alt_start_height {
+                            return Err(crate::storage::BelowPrunedHistory { height, lowest: floor }.into());
+                        }
                         tracing::info!(
                             "Fork point: height {} — our final_hash={} alt final_hash={}",
                             height,
@@ -6590,6 +6258,10 @@ pub async fn handle_sync_headers(&mut self, from: PeerId, reply_start: u64, head
             }
         }
 
+        let alt_end = alt_start_height + alternative_batches.len() as u64;
+        if alt_start_height < floor && alt_end <= floor {
+            return Err(crate::storage::BelowPrunedHistory { height: alt_end, lowest: floor }.into());
+        }
         anyhow::bail!("No divergence found — chains are identical over the received range")
     }
 
@@ -6838,18 +6510,13 @@ pub async fn handle_sync_headers(&mut self, from: PeerId, reply_start: u64, head
             &mut self,
             new_state: State,
             new_history: Vec<(u64, [u8; 32], Batch)>,
-            is_fast_forward: bool,
         ) -> Result<()> {
         self.cancel_mining();
 
         let fork_height = new_history.first().map(|(h, _, _)| *h).unwrap_or(0);
-        let is_actual_reorg = fork_height < self.state.height && !is_fast_forward;
+        let is_actual_reorg = fork_height < self.state.height;
 
-        if is_fast_forward {
-            tracing::warn!("FAST-FORWARD SYNC COMPLETE: Jumped from {} to {}", self.state.height, new_state.height);
-            self.chain_history.clear();
-            self.recent_headers.clear();
-        } else if is_actual_reorg {
+        if is_actual_reorg {
             tracing::warn!(
                 "CHAIN REORG at fork height {}: replacing blocks {}..{} with new chain to {}",
                 fork_height, fork_height, self.state.height, new_state.height
@@ -6956,12 +6623,6 @@ pub async fn handle_sync_headers(&mut self, from: PeerId, reply_start: u64, head
         self.sync.in_progress = false;
         self.trigger_mining();
 
-        // Close MMR Gossip Challenge exploit for sync paths as well:
-        // Credit/slash any pending DataHash claims for the heights we just safely committed.
-        for (h, _, batch) in &new_history {
-            self.credit_license_reputation_on_data_verified(*h, batch);
-        }
-        
         // --- Hardware-Safe Background Push Generation ---
         // Push the new chain tip to light clients so they recognize the reorg instantly
         if let Some((_, _, last_batch)) = new_history.last() {
@@ -7072,20 +6733,13 @@ pub async fn handle_sync_headers(&mut self, from: PeerId, reply_start: u64, head
             snap_height = snap_height.saturating_sub(100);
         }
 
+        let floor = self.storage.history_floor();
         while snap_height > 0 {
             if let Ok(Some(snap)) = self.storage.load_state_snapshot(snap_height) {
-                
-                // Verify snapshot matches disk before trusting it
-                let mut is_valid = true;
-                if let Ok(Some(prev)) = self.storage.load_batch(snap_height - 1) {
-                    if snap.header_hash != prev.extension.final_hash {
-                        is_valid = false;
-                    }
-                } else {
-                    is_valid = false;
-                }
 
-                if is_valid {
+                // Verify snapshot matches disk before trusting it, and that the
+                // blocks the next ones' timestamps are checked against are kept.
+                if snapshot_usable(&self.storage, snap_height, &snap, floor) {
                     tracing::info!("Self-healing: Rolling back state to valid snapshot at {}", snap_height);
                     self.state = snap;
                     self.state.target = adjust_difficulty(&self.state);
@@ -7116,9 +6770,7 @@ pub async fn handle_sync_headers(&mut self, from: PeerId, reply_start: u64, head
                     }
 
                     // Run normal tail pruning after a successful heal (only if pruning enabled)
-                    if self.prune {
-                        let _ = self.storage.prune_old_data(self.state.height);
-                    }
+                    self.maybe_prune();
                     
                     return;
                 }
@@ -7391,11 +7043,6 @@ pub async fn handle_sync_headers(&mut self, from: PeerId, reply_start: u64, head
                         tracing::error!("Failed to save state on gossip apply: {}", e);
                     }
 
-                    // Close the MMR Gossip Challenge exploit: now that the batch is cryptographically
-                    // validated and persisted, credit (or slash) any peers who previously replied
-                    // to our LicenseChallenge for this height with a DataHash claim.
-                    self.credit_license_reputation_on_data_verified(pre_height, &batch);
-
                     // Periodic snapshot 
                     if self.state.height > 0 && self.state.height % SNAPSHOT_INTERVAL == 0 {
                         if let Err(e) = self.storage.save_state_snapshot(self.state.height, &self.state) {
@@ -7509,7 +7156,7 @@ pub async fn handle_sync_headers(&mut self, from: PeerId, reply_start: u64, head
 
                 match self.evaluate_alternative_chain(fork_height, relevant, from).await {
                     Ok(Some((new_state, new_history))) => {
-                        self.perform_reorg(new_state, new_history, false).await?; 
+                        self.perform_reorg(new_state, new_history).await?;
                         self.try_apply_orphans().await;
                         // Check if peer has even more blocks
                         self.network.send(from, Message::GetState);
@@ -8452,55 +8099,88 @@ fn replay_blocks_into_state(
 /// Heavy background task to safely rebuild state from disk.
 async fn rebuild_state_from_disk(storage: crate::storage::Storage, target_height: u64, cache_start: Option<(u64, State)>) -> Result<State> {
     tokio::task::spawn_blocking(move || -> Result<State> {
-        let (mut state, replay_from, log_tag) = if let Some((start_h, start_state)) = cache_start {
-            (start_state, start_h, "REBUILD")
-        } else {
-            // Find best snapshot to replay from
-            let mut snap_height = (target_height / 100) * 100;
-            let mut best_snap = None;
-
-            while snap_height > 0 {
-                match storage.load_state_snapshot(snap_height) {
-                    Ok(Some(snap)) => {
-                        // Verify snapshot integrity against the batches on disk
-                        let mut is_valid = true;
-                        if let Ok(Some(prev)) = storage.load_batch(snap_height - 1) {
-                            if snap.header_hash != prev.extension.final_hash {
-                                tracing::warn!("Discarding snapshot at {} (does not match disk batches)", snap_height);
-                                is_valid = false;
-                            }
-                        } else {
-                            is_valid = false;
-                        }
-
-                        if is_valid {
-                            tracing::debug!("rebuild_state_from_disk: using snapshot at {} (target {})", snap_height, target_height);
-                            best_snap = Some((snap, snap_height));
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                snap_height = snap_height.saturating_sub(100);
-            }
-
-            let (s, h) = best_snap.unwrap_or_else(|| {
-                tracing::debug!("rebuild_state_from_disk: no snapshots found, replaying from genesis");
-                (State::genesis().0, 0)
-            });
-            (s, h, "REPLAY")
-        };
-
-        replay_blocks_into_state(
-            &storage,
-            &mut state,
-            replay_from,
-            target_height,
-            log_tag
-        )?;
-
-        Ok(state)
+        let start = rebuild_start(&storage, target_height, cache_start)?;
+        replay_from(&storage, start, target_height)
     }).await.map_err(|e| anyhow::anyhow!("State rebuild task panicked: {}", e))?
+}
+
+/// Where a rebuild of the state at `target_height` starts (the state, its
+/// height, and a log tag): the higher of the cached state given and the
+/// highest stored snapshot at or below the target that can be replayed from
+/// (`snapshot_usable`), else genesis.
+///
+/// A start is only any good with the blocks from it to the target stored,
+/// and the `DIFFICULTY_LOOKBACK` below it whose timestamps the replay checks
+/// the first blocks against. On a pruned node that rules out starts too
+/// close to its floor, cached ones too: after a long sync the cache holds
+/// the states the sync committed, far apart, and the replay from one below
+/// the floor failed on the first missing block, which the node took for a
+/// corrupt database. Nor is there genesis to fall back on. With no start
+/// left, the target is below what the node can rebuild:
+/// [`BelowPrunedHistory`], which callers tell from a damaged database.
+///
+/// [`BelowPrunedHistory`]: crate::storage::BelowPrunedHistory
+fn rebuild_start(
+    storage: &crate::storage::Storage,
+    target_height: u64,
+    cache_start: Option<(u64, State)>,
+) -> Result<(State, u64, &'static str)> {
+    let floor = storage.history_floor();
+    let replayable = |h: u64| floor == 0 || h >= floor.saturating_add(crate::core::DIFFICULTY_LOOKBACK);
+    let cached = cache_start.filter(|(h, _)| replayable(*h));
+    let cached_height = cached.as_ref().map(|(h, _)| *h);
+    let mut snap_height = (target_height / SNAPSHOT_INTERVAL) * SNAPSHOT_INTERVAL;
+    while snap_height > 0 && replayable(snap_height) && cached_height.map_or(true, |c| snap_height > c) {
+        if let Ok(Some(snap)) = storage.load_state_snapshot(snap_height) {
+            if snapshot_usable(storage, snap_height, &snap, floor) {
+                tracing::debug!("rebuild_state_from_disk: using snapshot at {} (target {})", snap_height, target_height);
+                return Ok((snap, snap_height, "REPLAY"));
+            }
+        }
+        snap_height -= SNAPSHOT_INTERVAL;
+    }
+    if let Some((start_h, start_state)) = cached {
+        return Ok((start_state, start_h, "REBUILD"));
+    }
+    if floor > 0 {
+        return Err(crate::storage::BelowPrunedHistory { height: target_height, lowest: floor }.into());
+    }
+    tracing::debug!("rebuild_state_from_disk: no snapshots found, replaying from genesis");
+    Ok((State::genesis().0, 0, "REPLAY"))
+}
+
+/// Replays the stored blocks from a [`rebuild_start`] up to `target_height`.
+fn replay_from(
+    storage: &crate::storage::Storage,
+    (mut state, from, log_tag): (State, u64, &'static str),
+    target_height: u64,
+) -> Result<State> {
+    replay_blocks_into_state(storage, &mut state, from, target_height, log_tag)?;
+    Ok(state)
+}
+
+/// Whether the stored snapshot `snap` of the state at `height` can be
+/// replayed from: it follows the block stored below it, and on a pruned node
+/// (`floor` > 0) the `DIFFICULTY_LOOKBACK` blocks below it are still stored.
+///
+/// The replay checks each block's timestamp against those before it
+/// (`validate_timestamp`). With some of them pruned, the first blocks after
+/// the snapshot would be checked against too few, by a stricter rule than
+/// the one they were mined under, and a valid block could fail: a rebuild
+/// failure the node would take for a corrupt database.
+fn snapshot_usable(storage: &crate::storage::Storage, height: u64, snap: &State, floor: u64) -> bool {
+    if floor > 0 && height < floor.saturating_add(crate::core::DIFFICULTY_LOOKBACK) {
+        return false;
+    }
+    let Some(below) = height.checked_sub(1) else { return false };
+    match storage.load_batch(below) {
+        Ok(Some(prev)) if prev.extension.final_hash == snap.header_hash => true,
+        Ok(Some(_)) => {
+            tracing::warn!("Discarding snapshot at {} (does not match disk batches)", height);
+            false
+        }
+        _ => false,
+    }
 }
 
 // ── Keypair persistence ─────────────────────────────────────────────────────
@@ -9176,11 +8856,11 @@ mod complex_tests {
         match cmd {
             NodeCommand::FinishSyncBatchesChunk {
                 peer, headers, fork_height, candidate_state, cursor, new_history,
-                is_fast_forward, is_valid, error_msg, session_started_at, peer_height, peer_depth,
+                is_valid, error_msg, session_started_at, peer_height, peer_depth,
             } => {
                 let _ = node.process_verified_batches_chunk(
                     peer, headers, fork_height, candidate_state, cursor, new_history,
-                    is_fast_forward, is_valid, error_msg, session_started_at, peer_height, peer_depth,
+                    is_valid, error_msg, session_started_at, peer_height, peer_depth,
                 ).await;
             }
             NodeCommand::FinishSyncHeadersChunk { peer, headers, is_valid, session_started_at } => {
@@ -9926,7 +9606,7 @@ mod complex_tests {
         state_b.target = adjust_difficulty(&state_b);
         let tip_hash = state_b.header_hash;
 
-        node.perform_reorg(state_b, vec![(2, tip_hash, b2_prime)], false).await.unwrap();
+        node.perform_reorg(state_b, vec![(2, tip_hash, b2_prime)]).await.unwrap();
         assert_eq!(node.state.height, 3);
         assert!(node.storage.load_batch(3).unwrap().is_none(), "the abandoned block above the new tip is gone");
         assert_eq!(node.storage.highest_batch().unwrap(), 2);
@@ -10312,7 +9992,6 @@ fn build_divergent_chain(
                 candidate_state: fork_state.clone(),
                 cursor: 5,
                 new_history: Vec::new(),
-                is_fast_forward: false,
                 in_flight: std::collections::BTreeMap::new(),
                 prefetch_buffer: std::collections::BTreeMap::new(),
             },
@@ -10386,7 +10065,6 @@ fn build_divergent_chain(
                 candidate_state: fork_state,
                 cursor: 3,
                 new_history: Vec::new(),
-                is_fast_forward: false,
                 in_flight: std::collections::BTreeMap::new(),
                 prefetch_buffer: std::collections::BTreeMap::new(),
             },
@@ -10445,7 +10123,6 @@ fn build_divergent_chain(
                 candidate_state: fork_state,
                 cursor: 1,
                 new_history: Vec::new(),
-                is_fast_forward: false,
                 in_flight: std::collections::BTreeMap::new(),
                 prefetch_buffer: std::collections::BTreeMap::new(),
             },
@@ -10512,7 +10189,6 @@ fn build_divergent_chain(
                 candidate_state: fork_a_state,
                 cursor: 3,
                 new_history: Vec::new(),
-                is_fast_forward: false,
                 in_flight: std::collections::BTreeMap::new(),
                 prefetch_buffer: std::collections::BTreeMap::new(),
             },
@@ -10554,7 +10230,6 @@ fn build_divergent_chain(
                 candidate_state: tip.clone(),
                 cursor: tip.height,
                 new_history: Vec::new(),
-                is_fast_forward: false,
                 in_flight: std::collections::BTreeMap::new(),
                 prefetch_buffer: std::collections::BTreeMap::new(),
             },
@@ -10991,5 +10666,283 @@ fn build_divergent_chain(
 
         // Unknown addresses are left alone.
         node.penalise_early_hang_up("/ip4/9.9.9.9/tcp/9333");
+    }
+
+    // ── Pruned history ──────────────────────────────────────────────────
+
+    /// As `pump_commands`, and the result of a state rebuild too, which that
+    /// leaves alone.
+    #[cfg(feature = "fast-mining")]
+    async fn pump_with_rebuilds(
+        node: &mut Node,
+        rx: &mut tokio::sync::mpsc::Receiver<NodeCommand>,
+    ) -> bool {
+        let cmd = match tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv()).await {
+            Ok(Some(c)) => c,
+            _ => return false,
+        };
+        match cmd {
+            rebuilt @ NodeCommand::FinishStateRebuild { .. } => node.finish_state_rebuild(rebuilt).await,
+            NodeCommand::FinishSyncHeadersChunk { peer, headers, is_valid, session_started_at } => {
+                let _ = node.process_verified_headers_chunk(peer, headers, is_valid, session_started_at).await;
+            }
+            _ => {}
+        }
+        true
+    }
+
+    #[cfg(feature = "fast-mining")]
+    fn below_history(e: anyhow::Error) -> Option<crate::storage::BelowPrunedHistory> {
+        e.downcast_ref::<crate::storage::BelowPrunedHistory>().copied()
+    }
+
+    /// A pruned node works from the blocks it has: fork searches skip what it
+    /// pruned, state rebuilds start only from a snapshot whose lookback it
+    /// kept, header downloads start where they can be linked and checked,
+    /// and a chain that forks below all that is set aside, without being
+    /// taken for a corrupt database or blamed on the peer.
+    ///
+    /// Fast-mining only: it mines past the first snapshot (100 blocks).
+    #[cfg(feature = "fast-mining")]
+    #[tokio::test]
+    async fn a_pruned_node_works_within_its_history() {
+        use crate::storage::BelowPrunedHistory;
+        let dir = tempdir().unwrap();
+        let (mut node, mut rx) = create_test_node_with_commands(dir.path()).await;
+        for _ in 0..105 {
+            node.try_mine().await.unwrap();
+        }
+        let tip = node.state.height;
+        assert_eq!(tip, 106);
+        assert!(node.storage.load_state_snapshot(100).unwrap().is_some());
+        assert_eq!(node.lowest_header_start(), 0, "archival: from genesis");
+
+        // Another node's chain, the same as ours up to height 90.
+        let dir_b = tempdir().unwrap();
+        let mut b = create_test_node(dir_b.path()).await;
+        let shared: Vec<Batch> = (1..90).map(|h| node.storage.load_batch(h).unwrap().unwrap()).collect();
+        b.sync.in_progress = true;
+        b.sync_requested_up_to = 90;
+        b.handle_batches_response(1, shared, PeerId::random()).await.unwrap();
+        assert_eq!(b.state.height, 90);
+        for _ in 0..10 {
+            b.try_mine().await.unwrap();
+        }
+        let theirs = b.storage.batches.load_headers(90, 100).unwrap();
+
+        node.storage.batches.prune_tail(20).unwrap();
+        assert_eq!(node.storage.history_floor(), 20);
+        assert_eq!(node.lowest_header_start(), 20 + DIFFICULTY_LOOKBACK);
+
+        // Fork search: headers from below the floor are compared from it.
+        let syncer = Syncer::new(node.storage.clone());
+        let ours = node.storage.batches.load_headers(20, tip).unwrap();
+        let mut headers: Vec<BatchHeader> = (10..20)
+            .map(|h| BatchHeader { height: h, ..ours[0].clone() })
+            .collect();
+        headers.extend(ours.iter().cloned());
+        assert_eq!(syncer.find_fork_point(&headers, 10, tip).unwrap(), tip, "one chain from the floor up");
+        let mut forked = headers.clone();
+        forked[25].extension.final_hash = [7; 32];
+        assert_eq!(syncer.find_fork_point(&forked, 10, tip).unwrap(), 35);
+        let mut forked = headers.clone();
+        forked[10].extension.final_hash = [7; 32];
+        assert_eq!(
+            below_history(syncer.find_fork_point(&forked, 10, tip).unwrap_err()),
+            Some(BelowPrunedHistory { height: 20, lowest: 20 }),
+            "different at our oldest block: they split below it",
+        );
+        assert!(below_history(syncer.find_fork_point(&headers[..5], 10, tip).unwrap_err()).is_some(), "nothing to compare");
+
+        // State rebuilds start from the snapshot at 100, whose lookback is
+        // kept; below it there is no genesis to fall back on.
+        let (_, from, _) = rebuild_start(&node.storage, 104, None).unwrap();
+        assert_eq!(from, 100);
+        let rebuilt = rebuild_state_from_disk(node.storage.clone(), 104, None).await.unwrap();
+        let cached = node.state_cache.iter().find(|(h, _)| *h == 104).unwrap().1.clone();
+        assert_eq!(rebuilt.midstate, cached.midstate);
+        assert_eq!(
+            below_history(rebuild_start(&node.storage, 95, None).unwrap_err()),
+            Some(BelowPrunedHistory { height: 95, lowest: 20 }),
+        );
+        // A cached state is a start only with its lookback kept too, and a
+        // higher snapshot beats it.
+        let cached_at = |h: u64| node.state_cache.iter().find(|(c, _)| *c == h).map(|(c, s)| (*c, s.clone()));
+        assert!(below_history(rebuild_start(&node.storage, 95, cached_at(30)).unwrap_err()).is_some(), "30 is under 20 + the lookback");
+        assert_eq!(rebuild_start(&node.storage, 95, cached_at(85)).unwrap().1, 85);
+        assert_eq!(rebuild_start(&node.storage, 104, cached_at(85)).unwrap().1, 100);
+        assert_eq!(rebuild_start(&node.storage, 104, cached_at(102)).unwrap().1, 102);
+
+        // Header downloads start where the first header can be linked and
+        // its timestamp checked, however old the cursor.
+        node.sync.set_last_sync_cursor(Some(5));
+        let peer = PeerId::random();
+        node.start_sync_session(peer, tip + 50, u128::MAX / 2, None);
+        assert_eq!(node.sync.awaited_header_start(peer), Some(80));
+
+        // A chain that doesn't continue our block below that start forks
+        // below what we keep: no step back further, and the peer is left
+        // alone for a while.
+        let mut unlinked = node.storage.batches.load_headers(80, 81).unwrap();
+        unlinked[0].prev_header_hash = [9; 32];
+        node.handle_sync_headers(peer, 80, unlinked).await.unwrap();
+        assert!(node.sync.session.is_none());
+        assert!(node.peer_forks_below_history(peer));
+        node.start_sync_session(peer, tip + 50, u128::MAX / 2, None);
+        assert!(node.sync.session.is_none(), "not again for a while");
+
+        // A fork above that start but below any snapshot to replay from:
+        // the rebuild has nowhere to start. No rollback, the chain is kept.
+        let mut chain = node.storage.batches.load_headers(80, 90).unwrap();
+        chain.extend(theirs);
+        node.state_cache.retain(|(h, _)| *h > 100);
+        let other = PeerId::random();
+        node.start_sync_session(other, 100, u128::MAX / 2, None);
+        assert_eq!(node.sync.awaited_header_start(other), Some(80));
+        node.handle_sync_headers(other, 80, chain).await.unwrap();
+        while pump_with_rebuilds(&mut node, &mut rx).await {}
+        assert!(node.sync.session.is_none());
+        assert!(node.peer_forks_below_history(other));
+        assert_eq!(node.state.height, tip, "no rollback");
+        assert_eq!(node.storage.highest_batch().unwrap(), tip - 1);
+
+        // The floor rising under a session: its block check stops rather than
+        // check timestamps against a window with blocks missing.
+        node.storage.batches.prune_tail(50).unwrap();
+        assert!(below_history(rebuild_start(&node.storage, 104, None).unwrap_err()).is_some(), "100 is under 50 + the lookback");
+        let state_101 = node.state_cache.iter().find(|(h, _)| *h == 101).unwrap().1.clone();
+        let third = PeerId::random();
+        node.sync.set_session(batches_session(third, node.storage.batches.load_headers(101, tip).unwrap(), &state_101));
+        let next = node.storage.load_batch(101).unwrap().unwrap();
+        assert_eq!(
+            below_history(node.handle_sync_batches(third, vec![next]).await.unwrap_err()),
+            Some(BelowPrunedHistory { height: 41, lowest: 50 }),
+        );
+    }
+
+    /// The pruner runs in the background, only on a node that prunes, and
+    /// not while a sync session may still be rebuilding state from disk.
+    #[tokio::test]
+    async fn pruning_runs_in_the_background_between_rebuilds() {
+        let dir = tempdir().unwrap();
+        let mut node = create_test_node(dir.path()).await;
+        let genesis = node.storage.load_batch(0).unwrap().unwrap();
+        for h in 1..150 {
+            node.storage.save_batch(h, &genesis).unwrap();
+        }
+        // A tip `PRUNE_DEPTH` above 100; what the blocks are doesn't matter here.
+        node.state.height = crate::core::PRUNE_DEPTH + 100;
+
+        node.maybe_prune();
+        assert_eq!(node.storage.history_floor(), 0, "an archival node keeps everything");
+
+        node.prune = true;
+        node.start_sync_session(PeerId::random(), node.state.height + 10, u128::MAX / 2, None);
+        assert!(matches!(node.sync.session.as_ref().map(|s| &s.phase), Some(SyncPhase::Headers { .. })));
+        node.maybe_prune();
+        assert!(!node.pruning.load(Ordering::Acquire), "not while a session is fetching headers");
+
+        node.sync.abort("next case");
+        node.maybe_prune();
+        for _ in 0..500 {
+            if !node.pruning.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(!node.pruning.load(Ordering::Acquire));
+        assert_eq!(node.storage.history_floor(), 100);
+    }
+
+    /// A peer that had nothing to send from where a session asked (a pruned
+    /// node, most likely) isn't asked from there again for a while.
+    #[tokio::test]
+    async fn a_peer_without_the_history_asked_for_is_left_alone() {
+        let dir = tempdir().unwrap();
+        let mut node = create_test_node(dir.path()).await;
+        for _ in 0..3 {
+            node.try_mine().await.unwrap();
+        }
+        let tip = node.state.clone();
+        let pruned = PeerId::random();
+        node.start_sync_session(pruned, tip.height + 10, u128::MAX / 2, None);
+        let start = node.sync.awaited_header_start(pruned).unwrap();
+        node.handle_sync_headers(pruned, start, Vec::new()).await.unwrap();
+        assert!(node.sync.session.is_none());
+        assert!(node.peer_lacks_history(pruned, start));
+        assert!(!node.peer_lacks_history(pruned, start + 1), "above it, it may have them");
+        node.start_sync_session(pruned, tip.height + 10, u128::MAX / 2, None);
+        assert!(node.sync.session.is_none(), "not asked from there again");
+        let other = PeerId::random();
+        node.start_sync_session(other, tip.height + 10, u128::MAX / 2, None);
+        assert_eq!(node.sync.session.as_ref().map(|s| s.peer), Some(other));
+
+        // Empty batches say the same.
+        node.sync.abort("next case");
+        let empty = PeerId::random();
+        node.sync.set_session(batches_session(empty, Vec::new(), &tip));
+        node.handle_sync_batches(empty, Vec::new()).await.unwrap();
+        assert!(node.peer_lacks_history(empty, tip.height));
+    }
+
+    /// Requests for blocks below a pruned floor are refused as such, over RPC
+    /// and the light protocol alike, and both say where history starts.
+    #[tokio::test]
+    async fn requests_below_a_pruned_floor_are_refused_as_such() {
+        use axum::extract::{Json, Path, State as Axum};
+        use crate::network::light_protocol::LightRequest;
+        use crate::rpc::handlers;
+
+        let dir = tempdir().unwrap();
+        let mut node = create_test_node(dir.path()).await;
+        for _ in 0..4 {
+            node.try_mine().await.unwrap();
+        }
+        node.storage.batches.prune_tail(3).unwrap();
+        let (handle, _rx) = node.create_handle();
+
+        let filters = |start_height| handlers::get_filters(
+            Axum(handle.clone()),
+            Json(crate::rpc::GetFiltersRequest { start_height, end_height: 5 }),
+        );
+        let refused = filters(1).await.err().expect("below the floor");
+        assert!(refused.error.starts_with("pruned:"), "{}", refused.error);
+        assert!(filters(3).await.is_ok());
+        let refused = handlers::get_batch(Axum(handle.clone()), Path(2)).await.err().unwrap();
+        assert!(refused.error.starts_with("pruned:"), "{}", refused.error);
+        let missing = handlers::get_batch(Axum(handle.clone()), Path(9)).await.err().unwrap();
+        assert!(missing.error.contains("not found"), "above the tip: just missing");
+        assert_eq!(handlers::get_state(Axum(handle.clone())).await.0.history_from, 3);
+
+        let peer = PeerId::random();
+        let refused = node.handle_light_request(peer, LightRequest::GetFilters { start_height: 1, end_height: 5 }).await;
+        assert!(!refused.ok && refused.error.unwrap().starts_with("pruned:"));
+        assert!(node.handle_light_request(peer, LightRequest::GetFilters { start_height: 3, end_height: 5 }).await.ok);
+        let refused = node.handle_light_request(peer, LightRequest::GetBlock { height: 2 }).await;
+        assert!(!refused.ok && refused.error.unwrap().starts_with("pruned:"));
+        let state = node.handle_light_request(peer, LightRequest::GetState).await;
+        assert_eq!(state.data.unwrap()["history_from"], 3);
+    }
+
+    /// Chats with `Commitment` and `DataHash` attachments are user messages
+    /// and reach the inbox; they used to be taken for pruning-license
+    /// traffic and dropped. License challenges from older nodes are dropped.
+    #[tokio::test]
+    async fn chats_with_commitments_and_hashes_reach_the_inbox() {
+        let dir = tempdir().unwrap();
+        let mut node = create_test_node(dir.path()).await;
+        let from = PeerId::random();
+        let chat = |sender: &str, attachments: Vec<ChatAttachment>| {
+            let timestamp = crate::core::state::current_timestamp();
+            let words = vec![1, 2];
+            let nonce = mine_chat_pow_v2(sender.to_string(), timestamp, None, words.clone(), attachments.clone());
+            Message::ChatV2 { sender: sender.to_string(), timestamp, nonce, reply_to: None, words, attachments }
+        };
+        node.handle_message(from, chat("alice", vec![ChatAttachment::Commitment([1; 32])]), None).await.unwrap();
+        node.handle_message(from, chat("bob", vec![ChatAttachment::DataHash([2; 32])]), None).await.unwrap();
+        let challenge = ChatAttachment::LicenseChallenge { commitment: [3; 32], height: 5, salt: [4; 32] };
+        node.handle_message(from, chat("system", vec![challenge]), None).await.unwrap();
+        let senders: Vec<String> = node.chat_history.read().await.iter().map(|m| m.sender.clone()).collect();
+        assert_eq!(senders, ["alice", "bob"]);
     }
 }

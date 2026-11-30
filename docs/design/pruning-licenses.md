@@ -4,6 +4,10 @@
 **Date**: 2026-05-28  
 **Related**: Post-review work on archival node incentives, "pay to prune" mechanism, and the tragedy of the commons in blockchain state growth.
 
+> **The P2P layer of the v1 implementation is switched off; see
+> [§12](#12-status-p2p-layer-switched-off-2026-11).** The on-chain license
+> coins and the wallet commands are unchanged.
+
 ---
 
 ## 1. Executive Summary & Motivation
@@ -416,3 +420,54 @@ This delivers a working, philosophically aligned, review-hardened foundation for
 ---
 
 **Cargo status at completion**: clean (dev profile). All 8 tracked todos completed in sequence without introducing new warnings or compile errors.
+
+## 12. Status: P2P layer switched off (2026-11)
+
+The node no longer runs the off-chain half of v1: license advertisements,
+MMR Gossip Challenges and their responses, the per-license reputation, and
+the GetBatches quota "exemption" are gone (`src/license.rs` and its wiring in
+`src/node.rs`). What remains: the license covenant, issuing, buying and
+listing licenses in the wallet, and the `LicenseChallenge` chat attachment
+type on the wire (so older nodes' messages still decode; they are dropped).
+`--license-wallet` / `license_wallet_path` are still accepted and log that
+they have no effect.
+
+### Why
+
+None of it worked, and parts of it did harm:
+
+- **Challenges and responses never arrived.** Both were sent as `ChatV2` with
+  a random nonce instead of the 20-bit chat PoW, so every receiver rejected
+  them as invalid PoW and docked the sender's peer score. A challenge that
+  "timed out" then counted against the honest archiver's reputation.
+- **Holdings were unauthenticated.** A peer "held" whatever license
+  commitments it attached to a chat: nothing checked a signature, or that the
+  commitment was a live license coin. Nothing in this codebase sent such
+  advertisements anyway (`advertise_pruning_licenses` had no callers).
+- **User chats were swallowed.** Any chat carrying a `Commitment` or
+  `DataHash` attachment, both general user attachments, was taken for license
+  traffic: not stored, relayed or pushed to wallets.
+- **The exemption pointed the wrong way.** It raised the GetBatches quota of
+  peers *requesting* blocks that claimed a license, where a license was meant
+  to excuse a pruner from *serving* them, and anyone could claim one.
+- **Pruned nodes couldn't audit.** Challenges picked any height from genesis,
+  which the pruned challengers the market is for don't have, so they could
+  only hand out unverifiable "liveness" credit.
+
+The problem pruned nodes actually have, finding peers that still hold old
+blocks, is now handled without licenses: a node remembers peers that
+answered a sync request with nothing (`Node::history_gaps`) and syncs from
+others, and pruned nodes refuse requests below their floor explicitly
+(`/state` reports `history_from`).
+
+### What a v2 needs
+
+- A dedicated request/response message, not chat, with its own rate limits.
+- Holdings proven, not claimed: an advertisement signed by the key that
+  controls the license coin, checked against the UTXO set and the covenant.
+- Audits any node can check without the block: answer a challenge with the
+  block (or a chunk of it) and a proof against a commitment every node keeps,
+  such as the state's chain MMR, so a pruned challenger can verify it.
+- A reason to buy: today no node is penalized for pruning, so an exemption
+  exempts from nothing. The serving obligation (and its penalty) has to be
+  designed first, and the license priced against it.

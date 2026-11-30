@@ -406,6 +406,39 @@ mod legacy {
     }
 }
 
+/// Work this node can't do because it pruned the blocks it needs: rebuilding
+/// the state at `height`, or finding where a peer's chain forks from ours
+/// when the chains already differ at `lowest`, the oldest block still stored.
+///
+/// Returned inside an `anyhow::Error` (find it with `downcast_ref`) so that
+/// callers can tell it from a damaged database. Nothing is wrong with the
+/// node: it can't check or follow a chain that forks this deep without the
+/// older blocks, which only an archival node has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BelowPrunedHistory {
+    pub height: u64,
+    pub lowest: u64,
+}
+
+impl std::fmt::Display for BelowPrunedHistory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "height {} needs blocks this pruned node no longer has (it keeps heights {} and up)",
+            self.height, self.lowest
+        )
+    }
+}
+
+impl std::error::Error for BelowPrunedHistory {}
+
+/// What a node tells a client (RPC or light protocol) that asked for blocks
+/// it pruned: `from` is the lowest height asked for, `lowest` the lowest one
+/// kept. It starts with "pruned:" so clients can tell it from other errors.
+pub fn pruned_request_error(from: u64, lowest: u64) -> String {
+    format!("pruned: this node keeps blocks from height {lowest} on; ask an archival node for heights {from}..{lowest}")
+}
+
 #[derive(Debug, Clone)]
 pub struct Storage {
     db: Arc<Database>,
@@ -574,14 +607,21 @@ pub fn get_archived_signature(&self, wots_pk: &[u8; 32]) -> Result<Option<Vec<u8
     ///     post ∀ h • h < current_height? - PRUNE_DEPTH ⇒
     ///            h ∉ batches' ∧ h ∉ headers' ∧ h ∉ filters'
     /// ```
-    pub fn prune_old_data(&self, current_height: u64) -> Result<()> {
+    pub fn prune_old_data(&self, current_height: u64) -> Result<u64> {
         if current_height < crate::core::PRUNE_DEPTH {
-            return Ok(());
+            return Ok(0);
         }
 
         let prune_up_to = current_height - crate::core::PRUNE_DEPTH;
-        self.batches.prune_tail(prune_up_to)?;
-        Ok(())
+        self.batches.prune_tail(prune_up_to)
+    }
+
+    /// The height below which this node has no blocks: the lowest one stored,
+    /// or 0 when nothing has been pruned (an archival node, or no blocks yet).
+    /// A read error counts as 0, so a caller never refuses work on account of
+    /// a floor it couldn't read.
+    pub fn history_floor(&self) -> u64 {
+        self.batches.lowest().ok().flatten().unwrap_or(0)
     }
 
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
