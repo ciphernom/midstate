@@ -26,8 +26,8 @@ import * as net from './net.js';
 import { Mining, EFFORTS, MAX_THREADS, DEFAULT_POOL_URL } from './mining.js';
 import { qrSvg } from './qr.js';
 import { startBridge } from './bridge.js';
+import { walletStore } from './walletstore.js';
 
-const WALLET_KEY = 'midstate_wallet';        // the encrypted wallet, as the worker saves it
 const SWAPS_KEY = 'midstate_dex_swaps';      // the classic page's trades (their salts live only here)
 const BOOK_KEY = 'midstate_dex_orderbook';
 const THEME_KEY = 'mds-theme';
@@ -38,7 +38,25 @@ const store = {
     get(k) { try { return localStorage.getItem(k); } catch (_) { return null; } },
     set(k, v) { try { localStorage.setItem(k, v); return true; } catch (_) { return false; } },
 };
-const hasSavedWallet = () => store.get(WALLET_KEY) !== null;
+
+// ── where the wallet lives ──────────────────────────────────────────────────
+// The encrypted bundle lives in IndexedDB, not in a localStorage key: that key
+// is capped at about 5 MiB per origin and a wallet with history and coins
+// outgrows it, after which every save failed and the page blamed the user's
+// disk. walletstore.js carries the reasoning, the specification, and the move
+// of a wallet saved the old way.
+
+let savedBundle = null;        // the encrypted wallet as this page last read or wrote
+let saveWarned = 0;            // ms of the last failed save that was said aloud
+const hasSavedWallet = () => savedBundle !== null;
+
+/** Says a failed save once a minute: one save is attempted for every block. */
+function warnSaveFailed() {
+    const now = Date.now();
+    if (now - saveWarned < 60000) return;
+    saveWarned = now;
+    toast('This browser refused to save the wallet: its storage is full or blocked. Save a backup file now, from Settings.', 9000);
+}
 
 const app = {
     phase: 'loading',  // loading | elsewhere | welcome | locked | opening | wallet | broken
@@ -156,6 +174,7 @@ function startWorker() {
         if (e && e.preventDefault) e.preventDefault();
         fatal(`The wallet’s engine didn’t load${e && e.message ? ` (${e.message})` : ''}. Reload the page; your wallet is safe in this browser.`);
     };
+    post({ type: 'STORAGE_ACKS' });   // every save is answered, so the worker knows it landed
     net.attach({ post, log: addLog, change: () => update() });
     mining = new Mining({ wallet: worker, isWebRTC: net.isWebRTC, log: addLog });
     mining.on((kind, data) => {
@@ -187,11 +206,18 @@ function onWorker(msg) {
         case 'AUTO_CONNECT_WEBRTC':
             net.connect().catch(() => {});
             return;
-        case 'SAVE_WALLET':
-            if (!store.set(WALLET_KEY, payload)) {
-                toast('This browser refused to save the wallet. Free some space, or save a backup file now.', 9000);
-            }
+        case 'SAVE_WALLET': {
+            const id = msg.id;
+            savedBundle = payload;
+            walletStore.set(payload).then((ok) => {
+                if (ok) saveWarned = 0; else warnSaveFailed();
+                post({ type: 'SAVE_WALLET_ACK', payload: { id, ok } });
+            }, () => {
+                warnSaveFailed();
+                post({ type: 'SAVE_WALLET_ACK', payload: { id, ok: false } });
+            });
             return;
+        }
         case 'LOG':
             addLog(payload);
             return;
@@ -501,7 +527,7 @@ const passwordProblem = (a, b) => (a.length < 8 ? 'Use at least 8 characters.' :
 
 /** A backup file's text: the wallet goes into this browser, and any open
  *  trades it carries join the ones already here. */
-function openBackupText(text) {
+async function openBackupText(text) {
     let parsed;
     try { parsed = JSON.parse(text); } catch (_) { throw new Error('That file isn’t a Midstate backup.'); }
     let bundle = parsed;
@@ -513,7 +539,9 @@ function openBackupText(text) {
     if (!bundle || typeof bundle !== 'object' || !bundle.salt || !bundle.iv || !bundle.data) {
         throw new Error('That file isn’t a Midstate backup.');
     }
-    if (!store.set(WALLET_KEY, JSON.stringify(bundle))) throw new Error('This browser refused to save the wallet (its storage is full or blocked).');
+    const bundleText = JSON.stringify(bundle);
+    if (!(await walletStore.set(bundleText))) throw new Error('This browser refused to save the wallet (its storage is full or blocked).');
+    savedBundle = bundleText;
     app.phase = 'locked';
 }
 
@@ -1114,7 +1142,7 @@ function openScreen() {
             return;
         }
         try {
-            openBackupText(await f.text());
+            await openBackupText(await f.text());
             app.openError = '';
             toast('Backup opened. Unlock it with its password.');
             go('', true);
@@ -1146,7 +1174,7 @@ function lockedScreen() {
         if (app.unlocking) return;
         localErr = '';
         if (!pw.value) { localErr = 'Type your password.'; update(); pw.focus(); return; }
-        const bundleStr = store.get(WALLET_KEY);
+        const bundleStr = savedBundle;
         if (!bundleStr) { app.phase = 'welcome'; render(); return; }
         app.unlocking = true;
         app.unlockError = '';
@@ -3224,8 +3252,12 @@ function watchForUpdates() {
 
 async function boot() {
     document.title = 'Midstate wallet';
+    savedBundle = await walletStore.get();   // before the worker asks what to show
     render();
     watchForUpdates();
+    // A wallet the browser may evict is not a wallet: ask for storage that
+    // stays put (granted silently to installed apps and engaged sites).
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
     startBridge({
         post,
         isUnlocked: () => app.phase === 'wallet',

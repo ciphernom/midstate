@@ -33,6 +33,7 @@ import { addressChecksumOk } from './format.js';
 import { maxSendable } from './spend.js';
 import { Messenger, newBook } from './messages.js';
 import { merge as mergeRoom, checkOut as checkRoomOut } from './room.js';
+import { createSaveAcks } from './saveack.js';
 import { registerDigest, delegateDigest, registerOp, delegateOp, parseRoot, eligibleUntil, midstateStatus } from './bondedpow.js';
 import { nodeNextLeaf, reconciledLeaf } from './mssleaf.js';
 import init, { WebWallet, generate_phrase, compute_coin_id_hex, compute_commitment_hex, decrypt_cli_wallet, mine_commitment_pow, blake3_hash_hex, build_multisig_2of2_address, build_channel_state, build_channel_reveal, verify_mss_sig_wasm, mine_chat_pow_v2_wasm, build_htlc_bytecode_hex, build_covenant_htlc_bytecode_hex, build_limit_order_covenant_bytecode_hex, compute_p2pk_address_hex, qbolt_channel_address, qbolt_channel_bytecode_hex, qbolt_build_state, qbolt_build_refund_state, qbolt_build_close_reveal, qbolt_build_refund_reveal, qbolt_build_legacy_close_state, qbolt_build_legacy_close_reveal, address_to_checksummed_hex } from './pkg/wasm_wallet.js';
@@ -45,6 +46,12 @@ let wallet = null;
 
 /** @type {string|null} The user's password, held in memory for encrypting state saves. */
 let password = null;
+
+// ── saving the wallet ───────────────────────────────────────────────────────
+/** Posts a save and waits for the page to say whether it stored it (saveack.js). */
+const savers = createSaveAcks({ postMessage: (msg) => self.postMessage(msg) });
+/** Whether a failed save has been put in the log (it happens per block). */
+let saveFailureLogged = false;
 
 /** @type {boolean} Guard against concurrent send operations. */
 let isSending = false;
@@ -1974,25 +1981,56 @@ async function deriveCryptoKey(pwd, salt) {
 }
 
 /**
- * Encrypt and save the wallet state to localStorage (via main thread).
+ * Encrypt the wallet state and hand it to the page, which stores it.
  *
- * The state JSON is encrypted with AES-GCM-256, using a key derived from
- * the user's password via PBKDF2-SHA256 (100k iterations).
+ * ## Reasoning
  *
- * Note: MSS trees are NOT included — they live in IndexedDB. Only lightweight
- * metadata (address, height, next_leaf) is saved here.
+ * Everything this wallet signs is planned against `wState`, and several
+ * protections exist only because `wState` survives a crash: `pendingSpends`
+ * stops a one-time key signing twice, `dex_secrets` holds the preimage that is
+ * the only claim on a funded limit order, and `nextWotsIndex` keeps change off
+ * keys the chain has already seen. This call is the moment those promises
+ * become durable.
  *
- * @returns {Promise<void>}
+ * The page keeps the bundle in IndexedDB (app.js). It used to be one
+ * localStorage key, whose ~5 MiB per origin a busy wallet outgrows — history
+ * and coins grow with use — and once it did, every later save failed and no
+ * caller could tell. So the save is acknowledged now, and callers that must
+ * not act on an unpersisted state check the result.
+ *
+ * ## Formal Specification
+ *
+ * ```text
+ * Pre:
+ *   - password ≠ null, or this is a no-op that returns false
+ *
+ * Post:
+ *   result = true  ⇒  the page holds a bundle that decrypts, with `password`,
+ *                     to a snapshot of wState taken during this call
+ *   result = false ⇒  no such bundle was stored and wState is unchanged in
+ *                     memory; the caller must not act as if it were saved
+ * ```
+ *
+ * ## Safety / Invariants
+ *
+ * - I2 (dex_secrets): a record is written in memory before the funding commit
+ *   is broadcast; this call makes it durable, so `reserveAndLock` refuses to
+ *   return unless the result is true.
+ * - MSS trees are not in the bundle: they stay in IndexedDB and are loaded at
+ *   login. Only their metadata (address, height, next_leaf) is saved here.
+ * - The bundle is AES-GCM ciphertext; storage never sees plaintext.
+ *
+ * @returns {Promise<boolean>} whether the page stored the bundle.
  */
 async function saveState() {
-    if (!password) return;
+    if (!password) return false;
     const salt = crypto.getRandomValues(new Uint8Array(16));
     const iv   = crypto.getRandomValues(new Uint8Array(12));
     const key  = await deriveCryptoKey(password, salt);
     const enc  = new TextEncoder();
 
     // Strip any legacy fractional_data before saving — trees live in IndexedDB now.
-    // This ensures wallets upgraded from the FractionalMss era don't bloat localStorage.
+    // This ensures wallets upgraded from the FractionalMss era don't ship them twice.
     const cleanState = JSON.parse(JSON.stringify(wState));
     for (const addr of Object.keys(cleanState.mssAddrs)) {
         delete cleanState.mssAddrs[addr].fractional_data;
@@ -2004,7 +2042,18 @@ async function saveState() {
         iv:   normalizeHex(iv),
         data: normalizeHex(new Uint8Array(encrypted))
     };
-    self.postMessage({ type: 'SAVE_WALLET', payload: JSON.stringify(bundle) });
+
+    // The page answers with SAVE_WALLET_ACK; a page that never opts in
+    // (classic.html) keeps the old fire-and-forget behaviour.
+    const ok = await savers.send(JSON.stringify(bundle));
+
+    if (ok !== true && !saveFailureLogged) {
+        saveFailureLogged = true;
+        self.postMessage({ type: 'LOG', payload: 'Saving the wallet failed: this browser would not store it (its storage is full or blocked). Nothing has been lost; save a backup file.' });
+    } else if (ok === true) {
+        saveFailureLogged = false;
+    }
+    return ok === true;
 }
 
 // ── MSS leaf-reuse recovery ─────────────────────────────────────────────────
@@ -2917,6 +2966,15 @@ self.onmessage = async (e) => {
         if (type === 'INIT') {
             await init();
             self.postMessage({ type: 'INIT_DONE' });
+        }
+
+        else if (type === 'STORAGE_ACKS') {
+            // The page can tell us whether it stored a save (app.js does).
+            savers.enable();
+        }
+
+        else if (type === 'SAVE_WALLET_ACK') {
+            savers.settle(payload && payload.id, payload && payload.ok);
         }
 
         else if (type === 'RPC_RESPONSE') {
@@ -5742,6 +5800,23 @@ function getSpendableUtxos() {
  * Call this immediately after prepare_* returns and BEFORE any network broadcast.
  * Advances nextWotsIndex / MSS leaves, marks the input coin_ids as pending,
  * and persists everything so a crash cannot cause WOTS key reuse.
+ *
+ * ## Formal Specification
+ *
+ * ```text
+ * Pre:
+ *   - ctx names the inputs to sign and the outputs this transaction will own
+ *   - no byte of this transaction has been broadcast
+ *
+ * Post:
+ *   result = Ok(())  ⇒
+ *     pendingSpends ⊇ ctx inputs' coin_ids
+ *     nextWotsIndex ≥ ctx.next_wots_index
+ *     every MSS input's leaf counter advanced
+ *     saveState() = true — the reservation is durable
+ *   result = Err(_)  ⇒ nothing was broadcast; the in-memory reservation may
+ *     stand (a reload drops it: only a successful save is durable)
+ * ```
  */
 async function reserveAndLock(ctx, progressMsg) {
     // 0. Refuse to sign until a from-genesis scan has converged. Before that the
@@ -5802,7 +5877,17 @@ async function reserveAndLock(ctx, progressMsg) {
     }
 
     if (progressMsg) self.postMessage({ type: 'SEND_PROGRESS', payload: { msg: progressMsg } });
-    await saveState();
+
+    // Every caller broadcasts immediately after this returns: a send's commit,
+    // or a limit order's funding commit. If the page would not store the
+    // reservation, that broadcast would put a signed spend on chain while the
+    // key locks — and, for a limit order, the preimage that is the only claim
+    // on the coin — live in this tab alone. Refuse instead.
+    if (!(await saveState())) {
+        throw new Error("This browser would not store the wallet, so nothing was broadcast. "
+            + "Free some space in the browser (or unblock its storage), reload the page, and try again. "
+            + "Save a backup file first if you can.");
+    }
 }
 
 /** @type {number} Timestamp of last MSS progress UI update (throttle to 15fps). */

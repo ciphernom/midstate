@@ -1683,6 +1683,27 @@
         </div>
     </div>
     <script>
+        // ── Where the wallet lives ──────────────────────────────────────────
+        // The same store app.js imports (walletstore.js), loaded on first use:
+        // this page is a classic script, so it cannot import at the top. If the
+        // module cannot be fetched, fall back to the single key it used before,
+        // so an offline load of an older cache still opens the wallet.
+        let __walletStore = null;
+        function walletStore() {
+            if (!__walletStore) __walletStore = import('./walletstore.js').then(m => m.walletStore).catch(() => null);
+            return __walletStore;
+        }
+        async function walletRead() {
+            const s = await walletStore();
+            if (s) return s.get();
+            try { return localStorage.getItem('midstate_wallet'); } catch (_) { return null; }
+        }
+        async function walletWrite(text) {
+            const s = await walletStore();
+            if (s) return s.set(text);
+            try { localStorage.setItem('midstate_wallet', text); return true; } catch (_) { return false; }
+        }
+
         // ═══════════════════════════════════════════════════════════════
         //  Service Worker & Migration
         // ═══════════════════════════════════════════════════════════════
@@ -4461,7 +4482,7 @@ if ('serviceWorker' in navigator) {
         //  Worker Message Handler
         // ═══════════════════════════════════════════════════════════════
 
-        worker.onmessage = (e) => {
+        worker.onmessage = async (e) => {
             const { type, payload } = e.data;
 
             // MidstateConnect: fan worker messages to bridge subscribers.
@@ -4469,7 +4490,7 @@ if ('serviceWorker' in navigator) {
 
             switch (type) {
                 case 'INIT_DONE':
-                    walletExists = localStorage.getItem('midstate_wallet') !== null;
+                    walletExists = await walletRead() !== null;
                     if (walletExists) {
                         loginSec.classList.remove('hidden');
                         document.getElementById('btnLogin').disabled = false;
@@ -4506,7 +4527,7 @@ if ('serviceWorker' in navigator) {
                     break;
 
                 case 'SAVE_WALLET':
-                    localStorage.setItem('midstate_wallet', payload);
+                    walletWrite(payload);
                     break;
 
                 case 'SEED_REVEALED':
@@ -4973,11 +4994,11 @@ if ('serviceWorker' in navigator) {
             worker.postMessage({ type: 'CREATE', payload: { phrase, password, rpcUrl: getCleanRpcUrl() } });
         };
 
-        document.getElementById('btnLogin').onclick = () => {
+        document.getElementById('btnLogin').onclick = async () => {
             const password = document.getElementById('loginPwd').value;
             if (!password) return showToast("Password required.", "error");
             document.getElementById('btnLogin').disabled = true;
-            const bundleStr = localStorage.getItem('midstate_wallet');
+            const bundleStr = await walletRead();
             worker.postMessage({ type: 'LOGIN', payload: { password, rpcUrl: getCleanRpcUrl(), bundleStr } });
         };
 
@@ -5225,7 +5246,7 @@ document.getElementById('btnExport').onclick = () => {
                 reader.readAsArrayBuffer(file);
             } else {
                 const reader = new FileReader();
-                reader.onload = function(event) {
+                reader.onload = async function(event) {
                     try {
                         let parsed = JSON.parse(event.target.result);
                         let walletJsonText = event.target.result;
@@ -5247,7 +5268,7 @@ document.getElementById('btnExport').onclick = () => {
                             walletJsonText = JSON.stringify(parsed);
                         }
                         if (!parsed.salt || !parsed.iv || !parsed.data) throw new Error("Invalid backup format.");
-                        localStorage.setItem('midstate_wallet', walletJsonText);
+                        if (!(await walletWrite(walletJsonText))) throw new Error("This browser would not store the wallet.");
                         walletExists = true;
                         createSec.classList.add('hidden');
                         loginSec.classList.remove('hidden');

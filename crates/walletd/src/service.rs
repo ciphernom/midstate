@@ -2307,6 +2307,45 @@ impl Service {
 
     /// Called when a restore pass has scanned up to the tip.
     async fn finish_restore_pass(&mut self) {
+        let result = (|| -> Result<bool> {
+            use midstate::core::{compute_address, names::Rec};
+            use midstate::storage::name_index;
+
+            let w = self.wallet.as_ref().unwrap();
+            let db = self.node.storage.db();
+            let mut addrs = Vec::new();
+
+            for m in w.mss_keys() {
+                for r in name_index::names_of(db, &m.master_pk)? {
+                    addrs.push(compute_address(&m.master_pk));
+                    for rec in r.records {
+                        match rec {
+                            Rec::MdsKey { key, .. } | Rec::Identity(key) => {
+                                addrs.push(compute_address(&key));
+                            }
+                            Rec::MdsAddress(addr) => addrs.push(addr),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            let used = restore::highest_used(w, &addrs);
+            let rs = self.restore.as_mut().unwrap();
+            rs.note_used(used);
+            let target = (rs.highest_wots, rs.highest_mss);
+            restore::extend(self.wallet.as_mut().unwrap(), target, DEFAULT_MSS_HEIGHT)
+        })();
+
+        self.save_restore();
+        match result {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!("restore: name discovery failed: {e:#}");
+                return;
+            }
+        }
         let Some(win) = self.wallet.as_ref().map(restore::window) else { return };
         let Some(rs) = self.restore.as_mut() else { return };
         match rs.end(win) {

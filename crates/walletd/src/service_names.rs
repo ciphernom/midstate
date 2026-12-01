@@ -1317,6 +1317,10 @@ impl Service {
     /// Each tick: settle changes that landed or lost, keep held names
     /// working, and retry what is waiting, once a block.
     pub(super) async fn tick_names(&mut self, tip: u64) {
+        if self.restore.is_some() {
+            self.names.scanned_at = 0;
+            return;
+        }
         if tip > self.names.scanned_at {
             self.names.scanned_at = tip;
             self.adopt_names();

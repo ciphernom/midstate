@@ -18,6 +18,7 @@ const ASSETS = [
   // The page (index.html) and what it imports. A module missing from here
   // still loads, from the network; but offline it would not.
   'app.js',
+  'walletstore.js',
   'ui.js',
   'format.js',
   'names.js',
@@ -35,6 +36,7 @@ const ASSETS = [
   'icon-192.png',
   'worker.js',
   // What worker.js imports.
+  'saveack.js',
   'bondedpow.js',
   'mssleaf.js',
   'miner.js',
