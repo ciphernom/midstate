@@ -8,6 +8,14 @@
 // rate-limited (gatewayFetch). Moved here from the old single-file page
 // (classic.html) unchanged in what it does; only its hooks into the page are
 // new: hooks.post (to the worker), hooks.log, hooks.change (status).
+//
+// Who to dial, in order: the peers this browser reached last time (peers.js),
+// the built-in list below, and only then the seeds, whose HTTPS /state is how
+// a browser that knows nobody meets its first peer. The seeds are therefore a
+// cold start, not a dependency — a browser that has connected once never asks
+// them anything.
+
+import { loadPeers, rememberPeer, rememberPeers, isWebrtcAddr } from './peers.js';
 
 const hooks = {
     post: () => {},
@@ -21,11 +29,32 @@ function log(msg) { try { hooks.log(String(msg)); } catch (_) {} }
 let webrtcStatus = 'disconnected';
 let gatewayHealthy = null;
 function noteGateway(ok) {
+    if (ok) rememberGateway(_rpcUrl);
     if (gatewayHealthy !== ok) { gatewayHealthy = ok; hooks.change(); }
 }
 
 let lightClient = null;
-let _rpcUrl = "https://rpc.cypherpunk.gold";
+
+// The HTTPS gateway that requests fall back to. The seed is the default, but
+// the last gateway that answered is remembered, so a retired seed is not a
+// dead address for ever. WebRTC traffic never touches this.
+const GATEWAY_KEY = 'midstate_last_gateway';
+const DEFAULT_GATEWAY = "https://rpc.cypherpunk.gold";
+function savedGateway() { try { return localStorage.getItem(GATEWAY_KEY) || ''; } catch (_) { return ''; } }
+function rememberGateway(url) { try { if (url) localStorage.setItem(GATEWAY_KEY, url); } catch (_) {} }
+let _rpcUrl = savedGateway() || DEFAULT_GATEWAY;
+
+// Nodes dialed before the seeds are asked anything. webrtc-direct needs no
+// HTTPS — the address is the whole introduction — so these keep the wallet
+// working when the seeds are down or retired. The two below are the seed
+// nodes' own addresses: the cold-start floor, to be replaced by community
+// nodes as they run webrtc-direct listeners.
+const BOOTSTRAP_PEERS = [
+    "/ip4/74.208.253.44/udp/9335/webrtc-direct/certhash/uEiCTNpt4FH1jR4lzQHWuIDnUTyWSr1N4bMniW5Prhh2K0w",
+    "/ip4/134.199.148.215/udp/9335/webrtc-direct/certhash/uEiDwFtheq3OCKVvl4CWkujRc-e3L_eGxgz0wuQFsLXS4tA",
+];
+/** How many remembered peers are dialed before the built-in list. */
+const MAX_REMEMBERED_DIALS = 6;
 
 // ═══════════════════════════════════════════════════════════════
 //  WebRTC Pool Client (main thread)
@@ -134,82 +163,112 @@ async function findHeaviestNetworkState(rpcUrls) {
     return bestNode;
 }
 
+/** Addresses to try before asking the seeds: this browser's own list, then
+ *  the built-in one. Six remembered is enough to find a live peer without a
+ *  cold start crawling through dead addresses. */
+function autoDialList() {
+    const remembered = loadPeers().map(p => p.addr).slice(0, MAX_REMEMBERED_DIALS);
+    const list = [];
+    for (const addr of [...remembered, ...BOOTSTRAP_PEERS]) {
+        if (isWebrtcAddr(addr) && !list.includes(addr)) list.push(addr);
+    }
+    return list;
+}
+
+/** Ask the seeds, over HTTPS, which WebRTC addresses exist. This is the only
+ *  step that needs them, and it runs only when no peer above answered. */
+async function seedDialList() {
+    const best = await findHeaviestNetworkState([
+        "https://rpc.cypherpunk.gold",      // Sydney (Default)
+        "https://rpc.usa.cypherpunk.gold"   // USA
+    ]);
+    const addrs = (best.state.webrtc_addrs || [])
+        .filter(a => a.includes('webrtc-direct') && a.includes('certhash'));
+    if (addrs.length === 0) throw new Error("The seeds listed no WebRTC addresses.");
+
+    _rpcUrl = best.url;                    // a gateway that answered, for fallback
+    rememberGateway(best.url);
+
+    const communityPeers = addrs.slice(1).sort(() => Math.random() - 0.5);
+    return [...communityPeers, addrs[0]];
+}
+
+/** Remember who worked, and the peers they told us about, so the next load
+ *  never has to ask a seed. */
+function rememberWorkingPeers(client) {
+    const addrs = new Set();
+    if (client && client.connectedAddr) addrs.add(client.connectedAddr);
+    if (client && client.knownMultiaddrs) for (const a of client.knownMultiaddrs) addrs.add(a);
+    rememberPeers([...addrs]);
+    const n = loadPeers().length;
+    if (n) log(`[light] ${n} WebRTC peer(s) remembered for the next visit.`);
+}
+
+/** Open a light client on the first address in `dialList` that answers. */
+async function openClient(dialList) {
+    if (!dialList || dialList.length === 0) throw new Error("No WebRTC addresses available to dial.");
+
+    if (lightClient) {
+        // node.stop() can stall tearing down a dead/zombie session;
+        // don't let a hung teardown block the fresh dial. The old
+        // client object is dropped either way.
+        await Promise.race([
+            lightClient.stop().catch(() => {}),
+            new Promise(r => setTimeout(r, 5000)),
+        ]);
+        lightClient = null;
+    }
+
+    const client = await createLightClient();
+    lightClient = client;
+
+    client.onStatusChange((status) => {
+        updateWebRTCStatus(status);
+        if (status === 'connected') {
+            log('[light] WebRTC connected securely.');
+            client.discoverPeers().catch(()=>{});
+            _kaPing(true).catch(()=>{}); // Prove health immediately
+        } else if (status === 'failed') {
+            log('[light] WebRTC failed. Falling back to HTTPS.');
+            _lcMarkBad('status changed to failed');
+        }
+    });
+
+    client.onPushEvent((payload) => {
+        hooks.post({ type: 'PUSH_NEW_BLOCK', payload });
+    });
+
+    await client.start(dialList);
+    rememberWorkingPeers(client);
+}
+
 async function connectWebRTC(customAddr) {
     updateWebRTCStatus('connecting');
     try {
-        let dialList = [];
-
         if (customAddr) {
             // 1. MANUAL OVERRIDE MODE (Local Node)
-            dialList.push(customAddr);
-            log(`[light] Manual override. Dialing custom WebRTC peer: ${customAddr}`);
-            
             const userRpc = (localStorage.getItem('customRpcUrl') || '').trim();
             if (userRpc) {
                 _rpcUrl = userRpc;
                 log(`[light] Locked RPC to custom URL: ${_rpcUrl}`);
             }
-        } else {
-            // 2. AUTO-DISCOVERY MODE (Public Network)
-            const bootstrapUrls = [
-                "https://rpc.cypherpunk.gold",      // Sydney (Default)
-                "https://rpc.usa.cypherpunk.gold"   // USA
-            ];
-
-            try {
-                // Try to connect to HTTPS API first to find the best chain
-                let bestNode = await findHeaviestNetworkState(bootstrapUrls);
-                
-                const webrtcAddrs = (bestNode.state.webrtc_addrs || []).filter(a => a.includes('webrtc-direct') && a.includes('certhash'));
-                if (webrtcAddrs.length > 0) {
-                    const communityPeers = webrtcAddrs.slice(1).sort(() => Math.random() - 0.5);
-                    dialList.push(...communityPeers, webrtcAddrs[0]); 
-                }
-                
-                // Lock RPC URL to the trusted node
-                _rpcUrl = bestNode.url; 
-                
-            } catch (httpError) {
-                log("[light] HTTPS Bootstraps unreachable. Falling back to direct WebRTC...", "var(--accent)");
-                
-                // --- HARDCODED WEBRTC FALLBACKS ---
-                dialList.push("/ip4/74.208.253.44/udp/9335/webrtc-direct/certhash/uEiCTNpt4FH1jR4lzQHWuIDnUTyWSr1N4bMniW5Prhh2K0w");
-                dialList.push("/ip4/134.199.148.215/udp/9335/webrtc-direct/certhash/uEiDwFtheq3OCKVvl4CWkujRc-e3L_eGxgz0wuQFsLXS4tA");
-            }
+            log(`[light] Manual override. Dialing custom WebRTC peer: ${customAddr}`);
+            await openClient([customAddr]);
+            return;
         }
 
-        if (dialList.length === 0) throw new Error("No WebRTC addresses available to dial.");
-
-        if (lightClient) {
-            // node.stop() can stall tearing down a dead/zombie session;
-            // don't let a hung teardown block the fresh dial. The old
-            // client object is dropped either way.
-            await Promise.race([
-                lightClient.stop().catch(() => {}),
-                new Promise(r => setTimeout(r, 5000)),
-            ]);
-            lightClient = null;
+        // 2. AUTO-DISCOVERY MODE (Public Network)
+        //    Peers this browser knows, then the built-in list. The seeds are
+        //    the fallback for a browser that knows nobody — asking them first
+        //    is what made them a dependency.
+        try {
+            await openClient(autoDialList());
+            return;
+        } catch (peerError) {
+            log(`[light] No remembered or built-in peer answered (${peerError.message}); asking the seeds.`, 'var(--accent)');
         }
-        lightClient = await createLightClient();
-        
-        lightClient.onStatusChange((status) => {
-            updateWebRTCStatus(status);
-            if (status === 'connected') {
-                log('[light] WebRTC connected securely.');
-                lightClient.discoverPeers().catch(()=>{});
-                _kaPing(true).catch(()=>{}); // Prove health immediately
-            } else if (status === 'failed') {
-                log('[light] WebRTC failed. Falling back to HTTPS.');
-                _lcMarkBad('status changed to failed');
-            }
-        });
 
-        lightClient.onPushEvent((payload) => {
-            hooks.post({ type: 'PUSH_NEW_BLOCK', payload });
-        });
-
-        await lightClient.start(dialList);
-        
+        await openClient(await seedDialList());
     } catch (e) {
         log(`[light] Connect error: ${e.message}`, 'var(--red)');
         updateWebRTCStatus('failed');

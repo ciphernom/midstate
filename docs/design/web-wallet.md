@@ -17,8 +17,10 @@ The icon is the desktop app's (`icon-192.png` and `icon-512.png` are its
 
 The engine is unchanged in what it does: `worker.js` holds the keys and builds,
 signs and sends in WebAssembly; `net.js` (moved out of the old page) carries
-its requests over WebRTC or the HTTPS gateway; `mining.js` (also moved out)
-runs the miners. The page is `index.html` + `app.js`; `ui.js` has its
+its requests over WebRTC or the HTTPS gateway, dialing the peers it reached
+last time (`peers.js`) and a built-in list before it asks a seed anything;
+`mining.js` (also moved out) runs the miners. The page is `index.html` +
+`app.js`; `ui.js` has its
 building blocks, `format.js` its amounts, addresses and times, `names.js`
 names and their proofs, `spend.js` "send all", `bridge.js` MidstateConnect,
 `messages.js` (run by the worker) sealed messages, `room.js` the public room,

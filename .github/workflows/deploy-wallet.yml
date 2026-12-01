@@ -83,7 +83,7 @@ jobs:
           #    (registering and delegating bonds) and mssleaf.js (a node's answer
           #    on an MSS key's next leaf).
           for f in index.html classic.html manifest.json sw.js theme.js wallet.css \
-                   app.js walletstore.js ui.js format.js names.js spend.js messages.js room.js registrar.js net.js mining.js bridge.js \
+                   app.js walletstore.js ui.js format.js names.js spend.js messages.js room.js registrar.js net.js peers.js mining.js bridge.js \
                    qr.js qr_scan.js qr_reader.bundle.js \
                    icon-192.png icon-512.png \
                    worker.js saveack.js bondedpow.js mssleaf.js miner.js; do

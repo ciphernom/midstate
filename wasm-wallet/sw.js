@@ -27,6 +27,7 @@ const ASSETS = [
   'room.js',
   'registrar.js',
   'net.js',
+  'peers.js',
   'mining.js',
   'bridge.js',
   'qr.js',

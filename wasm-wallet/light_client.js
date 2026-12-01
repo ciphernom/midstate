@@ -156,6 +156,7 @@ export class LightClient {
     constructor() {
         this.node = null;
         this.connectedPeer = null;        // PeerId of currently connected full node
+        this.connectedAddr = null;        // multiaddr actually carrying the connection
         this.knownMultiaddrs = new Set();  // Set of multiaddr strings we can try
         this.isConnected = false;
         this.reconnectAttempts = 0;
@@ -256,6 +257,13 @@ onPushEvent(cb) {
             this.isConnected = true;
             this.reconnectAttempts = 0;
             this._emitStatus('connected');
+        });
+
+        // The address that carries the connection, as the transport reports
+        // it: net.js remembers it (peers.js) so the next visit can dial the
+        // same node without asking a seed.
+        this.node.addEventListener('connection:open', (evt) => {
+            try { this.connectedAddr = evt.detail.remoteAddr.toString(); } catch (_) {}
         });
 
         this.node.addEventListener('peer:disconnect', (evt) => {
