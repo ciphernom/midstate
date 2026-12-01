@@ -2307,44 +2307,40 @@ impl Service {
 
     /// Called when a restore pass has scanned up to the tip.
     async fn finish_restore_pass(&mut self) {
-        let result = (|| -> Result<bool> {
-            use midstate::core::{compute_address, names::Rec};
-            use midstate::storage::name_index;
-
-            let w = self.wallet.as_ref().unwrap();
-            let db = self.node.storage.db();
-            let mut addrs = Vec::new();
-
-            for m in w.mss_keys() {
-                for r in name_index::names_of(db, &m.master_pk)? {
-                    addrs.push(compute_address(&m.master_pk));
-                    for rec in r.records {
-                        match rec {
-                            Rec::MdsKey { key, .. } | Rec::Identity(key) => {
-                                addrs.push(compute_address(&key));
-                            }
-                            Rec::MdsAddress(addr) => addrs.push(addr),
-                            _ => {}
-                        }
-                    }
+        // A restore replays a phrase whose names may have been made on another
+        // device, carrying keys this wallet has not derived. Fold their
+        // addresses into the HD high-water marks so the pass that follows
+        // watches them. A failure is logged, not fatal: a pass that cannot end
+        // keeps signing blocked for good, which is worse than missing a name.
+        let used = {
+            let Some(w) = self.wallet.as_ref() else { return };
+            match self.name_addresses() {
+                Ok(addrs) if !addrs.is_empty() => restore::highest_used(w, &addrs),
+                Ok(_) => (None, None),
+                Err(e) => {
+                    tracing::warn!("restore: name discovery failed: {e:#}; finishing the pass without it");
+                    (None, None)
                 }
             }
+        };
 
-            let used = restore::highest_used(w, &addrs);
-            let rs = self.restore.as_mut().unwrap();
-            rs.note_used(used);
-            let target = (rs.highest_wots, rs.highest_mss);
-            restore::extend(self.wallet.as_mut().unwrap(), target, DEFAULT_MSS_HEIGHT)
-        })();
-
+        let Some(rs) = self.restore.as_mut() else { return };
+        rs.note_used(used);
+        let target = (rs.highest_wots, rs.highest_mss);
+        let grew = match self.wallet.as_mut() {
+            Some(w) => restore::extend(w, target, DEFAULT_MSS_HEIGHT),
+            None => Ok(false),
+        };
         self.save_restore();
-        match result {
+        match grew {
+            // The window grew, so this pass is not finished: leaving `start`
+            // in place lets the next tick's end() see the growth and restart
+            // the scan from genesis.
             Ok(true) => return,
             Ok(false) => {}
-            Err(e) => {
-                tracing::warn!("restore: name discovery failed: {e:#}");
-                return;
-            }
+            Err(e) => tracing::warn!(
+                "restore: extending the watched window failed: {e:#}; finishing the pass without it"
+            ),
         }
         let Some(win) = self.wallet.as_ref().map(restore::window) else { return };
         let Some(rs) = self.restore.as_mut() else { return };
@@ -2388,6 +2384,36 @@ impl Service {
                 let _ = self.events.send(WalletEvent::WalletChanged);
             }
         }
+    }
+
+    /// The addresses carried by names this wallet's MSS keys own: each master
+    /// key's own address, plus every key or address a record names. Empty when
+    /// the wallet holds no names — which also keeps `highest_used`, and the HD
+    /// index rebuild inside it, off the tick path for most wallets.
+    fn name_addresses(&self) -> Result<Vec<[u8; 32]>> {
+        use midstate::core::{compute_address, names::Rec};
+        use midstate::storage::name_index;
+
+        let Some(w) = self.wallet.as_ref() else { return Ok(Vec::new()) };
+        let db = self.node.storage.db();
+        let mut addrs = Vec::new();
+        for m in w.mss_keys() {
+            let names = name_index::names_of(db, &m.master_pk)?;
+            if names.is_empty() {
+                continue;
+            }
+            addrs.push(compute_address(&m.master_pk));   // once per master, not per name
+            for r in names {
+                for rec in r.records {
+                    match rec {
+                        Rec::MdsKey { key, .. } | Rec::Identity(key) => addrs.push(compute_address(&key)),
+                        Rec::MdsAddress(addr) => addrs.push(addr),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(addrs)
     }
 
     /// A tree generated after a restore is the phrase's next index, which the

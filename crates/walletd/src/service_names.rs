@@ -1317,6 +1317,10 @@ impl Service {
     /// Each tick: settle changes that landed or lost, keep held names
     /// working, and retry what is waiting, once a block.
     pub(super) async fn tick_names(&mut self, tip: u64) {
+        // While a restore is passing, the key set is still growing: a name
+        // adopted now could be one the recovery phrase already owns, and would
+        // be adopted again after the pass. Leave scanned_at at 0 so every name
+        // is read once restore finishes.
         if self.restore.is_some() {
             self.names.scanned_at = 0;
             return;
