@@ -52,6 +52,7 @@ let _rpcUrl = savedGateway() || DEFAULT_GATEWAY;
 const BOOTSTRAP_PEERS = [
     "/ip4/74.208.253.44/udp/9335/webrtc-direct/certhash/uEiCTNpt4FH1jR4lzQHWuIDnUTyWSr1N4bMniW5Prhh2K0w",
     "/ip4/134.199.148.215/udp/9335/webrtc-direct/certhash/uEiDwFtheq3OCKVvl4CWkujRc-e3L_eGxgz0wuQFsLXS4tA",
+    "/ip4/134.199.148.215/udp/9335/webrtc-direct/certhash/uEiBpiHIw5GyoRf0u-sJsKBsKv_Dcmc-LXcwx9Iyvq8q87g/p2p/12D3KooWPbR63SQg1UBLpAMiNngqrRHGM4LaMP8ieAJUxhfw7dxv",
 ];
 /** How many remembered peers are dialed before the built-in list. */
 const MAX_REMEMBERED_DIALS = 6;
