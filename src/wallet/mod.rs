@@ -119,6 +119,32 @@ impl HistoryEntry {
     fn default_kind() -> String { "sent".into() }
 }
 
+/// One post-quantum coin this wallet found by scanning the PQ payloads.
+///
+/// Stored as plain data on purpose: the root crate carries no `midwimble`
+/// dependency (it is the WASM-safe half of the tree), so the wallet file records
+/// what the wallet found and `walletd::pq` rebuilds the ledger types from it.
+///
+/// The mask is the opening's secret half and the commitment rows are what the
+/// ledger keeps; together they are what spending a PQ coin needs, and neither can
+/// be recomputed without the seed and a rescan.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PqCoinRecord {
+    /// Where the coin sits in the PQ set: `SHAKE256(domain ‖ txid ‖ index)`.
+    pub outpoint: [u8; 32],
+    /// What it is worth, recovered by opening the output's sealed payload.
+    pub value: u64,
+    /// The opening mask, row by row.
+    #[serde(default)]
+    pub mask: Vec<Vec<u8>>,
+    /// The commitment rows, row by row (`RANK` rows of `N` coefficients).
+    #[serde(default)]
+    pub commitment: Vec<Vec<i64>>,
+    /// The height the output was created at.
+    #[serde(default)]
+    pub height: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WalletData {
     /// Receiving keys (not yet associated with a value).
@@ -133,6 +159,18 @@ pub struct WalletData {
     pub history: Vec<HistoryEntry>,
     #[serde(default)]
     pub last_scan_height: u64,
+
+    // ── Post-quantum state ──────────────────────────────────────────────
+    // Empty/0 for every wallet that has never scanned the PQ ledger, which is
+    // every file written before this field existed: a legacy wallet loads with
+    // no PQ coins and rescans from the start when it is first asked for one.
+    /// PQ coins found by scanning, with the openings that spend them.
+    #[serde(default)]
+    pub pq_coins: Vec<PqCoinRecord>,
+    /// Highest PQ height scanned, inclusive of nothing: the next scan starts
+    /// here.
+    #[serde(default)]
+    pub pq_scanned_height: u64,
 
     // ── HD derivation state ─────────────────────────────────────────────
     // These fields are None/0 for legacy (pre-HD) wallets.
@@ -198,6 +236,8 @@ impl WalletData {
             pending: Vec::new(),
             history: Vec::new(),
             last_scan_height: 0,
+            pq_coins: Vec::new(),
+            pq_scanned_height: 0,
             master_seed: None,
             next_wots_index: 0,
             next_mss_index: 0,

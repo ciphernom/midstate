@@ -104,6 +104,14 @@ enum Cmd {
     NewAddress { mss: bool, label: Option<String>, resp: oneshot::Sender<Result<AddressInfo>> },
     Addresses(oneshot::Sender<Result<Vec<AddressInfo>>>),
     Balance(oneshot::Sender<Result<Balance>>),
+    PqAddress(oneshot::Sender<Result<String>>),
+    PqBalance(oneshot::Sender<Result<crate::api::PqBalance>>),
+    PqSend {
+        to: String,
+        amount: u64,
+        fee: u64,
+        resp: oneshot::Sender<Result<[u8; 32]>>,
+    },
     Coins(oneshot::Sender<Result<Vec<CoinView>>>),
     History(oneshot::Sender<Result<Vec<HistoryView>>>),
     Sends(oneshot::Sender<Vec<SendProgress>>),
@@ -367,6 +375,19 @@ impl WalletdHandle {
     }
     pub async fn balance(&self) -> Result<Balance> {
         ask!(self, Balance)
+    }
+    /// The wallet's post-quantum receive address (`mwpq1…`).
+    pub async fn pq_address(&self) -> Result<String> {
+        ask!(self, PqAddress)
+    }
+    /// What the PQ half of this wallet holds, and how far it has synced.
+    pub async fn pq_balance(&self) -> Result<crate::api::PqBalance> {
+        ask!(self, PqBalance)
+    }
+    /// Sends PQ value: builds a `LactTx` transfer from this wallet's own PQ
+    /// coins and hands it to the node.
+    pub async fn pq_send(&self, to: String, amount: u64, fee: u64) -> Result<[u8; 32]> {
+        ask!(self, PqSend { to: to, amount: amount, fee: fee })
     }
     pub async fn coins(&self) -> Result<Vec<CoinView>> {
         ask!(self, Coins)
@@ -1165,6 +1186,15 @@ impl Service {
             }
             Cmd::Balance(resp) => {
                 let _ = resp.send(self.balance().await);
+            }
+            Cmd::PqAddress(resp) => {
+                let _ = resp.send(self.pq_address());
+            }
+            Cmd::PqBalance(resp) => {
+                let _ = resp.send(self.pq_balance());
+            }
+            Cmd::PqSend { to, amount, fee, resp } => {
+                let _ = resp.send(self.pq_send(&to, amount, fee).await);
             }
             Cmd::Coins(resp) => {
                 let _ = resp.send(self.coins().await);
@@ -2010,6 +2040,89 @@ impl Service {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// The wallet's PQ identity, or why it has none.
+    ///
+    /// Derived, never stored: the seed is in the wallet file and the identity is
+    /// a hash of it, so there is nothing to keep in step and nothing to leak.
+    fn pq_identity(&self) -> Result<crate::pq::PqIdentity> {
+        let w = self.wallet.as_ref().ok_or_else(|| anyhow!("wallet is locked"))?;
+        crate::pq::PqIdentity::from_master_seed(w.data.master_seed)
+    }
+
+    fn pq_address(&self) -> Result<String> {
+        Ok(self.pq_identity()?.address_text())
+    }
+
+    fn pq_balance(&self) -> Result<crate::api::PqBalance> {
+        let identity = self.pq_identity()?;
+        let w = self.wallet.as_ref().ok_or_else(|| anyhow!("wallet is locked"))?;
+        let state = crate::pq::PqState::load(&w.data)?;
+        let mwb = self
+            .mwb_node
+            .as_ref()
+            .ok_or_else(|| anyhow!("the midwimble node is not running"))?;
+        let view = mwb.lact_view();
+        // What the chain still holds is what can be spent; the wallet's list is
+        // a cache of what it found, so the answer comes from the set.
+        let confirmed: Vec<_> = state
+            .coins
+            .iter()
+            .filter(|c| view.utxos.iter().any(|(outpoint, _)| *outpoint == c.outpoint))
+            .map(|c| c.value)
+            .collect();
+        Ok(crate::api::PqBalance {
+            address: identity.address_text(),
+            confirmed: confirmed.iter().sum(),
+            coin_count: confirmed.len(),
+            scanned_height: state.scanned_height,
+            tip: view.tip,
+            mempool_txs: view.mempool.len(),
+            error: view.error.clone(),
+        })
+    }
+
+    /// Builds and submits a PQ transfer.
+    ///
+    /// The wallet spends every PQ coin it holds: a transfer has two output slots,
+    /// so a payment that is not the whole balance needs its change back in a
+    /// second transaction, and pretending otherwise would silently lose it.
+    async fn pq_send(&self, to: &str, amount: u64, fee: u64) -> Result<[u8; 32]> {
+        let identity = self.pq_identity()?;
+        let w = self.wallet.as_ref().ok_or_else(|| anyhow!("wallet is locked"))?;
+        let state = crate::pq::PqState::load(&w.data)?;
+        let mwb = self
+            .mwb_node
+            .as_ref()
+            .ok_or_else(|| anyhow!("the midwimble node is not running"))?;
+        let view = mwb.lact_view();
+        if let Some(e) = &view.error {
+            bail!("the node's PQ set is out of step with the chain: {e}");
+        }
+        let live: Vec<_> = state
+            .coins
+            .iter()
+            .filter(|c| view.utxos.iter().any(|(outpoint, _)| *outpoint == c.outpoint))
+            .collect();
+        if live.is_empty() {
+            bail!("no PQ coins to spend");
+        }
+        let total: u64 = live.iter().map(|c| c.value).sum();
+        let needed = amount
+            .checked_add(fee)
+            .ok_or_else(|| anyhow!("amount plus fee overflows"))?;
+        if total != needed {
+            bail!(
+                "your PQ coins total {total}, and the payment plus fee is {needed}: \
+                 spend the whole balance, or receive the change in a second transfer"
+            );
+        }
+        let to_addr = midwimble::core::lact::stealth::PqAddress::decode(to.trim())
+            .map_err(|e| anyhow!("not a PQ address: {e}"))?;
+        let mut rng = crate::pq::os_rng();
+        let tx = crate::pq::transfer_refs(&identity, &live, &to_addr, amount, fee, &mut rng)?;
+        mwb.submit_lact_tx(tx).await
     }
 
     async fn balance(&self) -> Result<Balance> {

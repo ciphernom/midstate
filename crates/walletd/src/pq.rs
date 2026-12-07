@@ -45,7 +45,7 @@ use anyhow::{anyhow, bail, Context as _, Result};
 use midwimble::core::lact::burn::BurnNote;
 use midwimble::core::lact::coin::{Coin, LactContext, Opening};
 use midwimble::core::lact::ledger::{output_outpoint, LactUtxoSet};
-use midwimble::core::lact::params::SEED_LEN;
+use midwimble::core::lact::params::{MASK_ROW_BYTES, M, D, N, SEED_LEN};
 use midwimble::core::lact::Poly;
 use midwimble::core::lact::stealth::{MasterSeed, PqAddress, ScanKey, SpendKey, MASTER_SEED_BYTES};
 use midwimble::core::lact::tx::{LactKind, LactTx, MintTicket, PayRef, SpendRef};
@@ -54,6 +54,7 @@ use midwimble::core::mw::builder::Spendable;
 use midwimble::core::mw::stealth::StealthAddress;
 use midwimble::core::mw::transaction::Transaction;
 use midwimble::core::types::LactBatch;
+use midstate::wallet::{PqCoinRecord, WalletData};
 
 /// Domain the PQ master seed is hashed from.
 ///
@@ -77,6 +78,23 @@ pub fn params_seed() -> [u8; SEED_LEN] {
 /// The PQ parameters every coin in this wallet is built under.
 pub fn context() -> LactContext {
     LactContext::init(&params_seed())
+}
+
+/// `rand`'s generator as the ledger's one-method interface.
+///
+/// `core::lact` stays dependency free, so it names its own `RngCore`; this is
+/// the adapter, and it is the only place the two meet.
+pub struct WalletRng<R>(pub R);
+
+impl<R: rand::RngCore> RngCore for WalletRng<R> {
+    fn fill_bytes(&mut self, dst: &mut [u8]) {
+        self.0.fill_bytes(dst);
+    }
+}
+
+/// The generator production spends use: the operating system's.
+pub fn os_rng() -> WalletRng<rand::rngs::OsRng> {
+    WalletRng(rand::rngs::OsRng)
 }
 
 /// A wallet's post-quantum identity: one seed, its keys, its address.
@@ -234,6 +252,23 @@ pub fn transfer(
     fee: u64,
     rng: &mut impl RngCore,
 ) -> Result<LactTx> {
+    let refs: Vec<&PqCoin> = coins.iter().collect();
+    transfer_refs(identity, &refs, to, amount, fee, rng)
+}
+
+/// [`transfer`] over borrowed coins, for a caller whose coins live in a state it
+/// does not want to move out of.
+///
+/// # Postconditions
+/// - The same as [`transfer`].
+pub fn transfer_refs(
+    identity: &PqIdentity,
+    coins: &[&PqCoin],
+    to: &PqAddress,
+    amount: u64,
+    fee: u64,
+    rng: &mut impl RngCore,
+) -> Result<LactTx> {
     if coins.is_empty() {
         bail!("no PQ coins to spend");
     }
@@ -381,6 +416,206 @@ fn random_mask(rng: &mut impl RngCore) -> [u8; 32] {
 fn spend_placeholder_address() -> StealthAddress {
     use midwimble::core::mw::WalletKeys;
     WalletKeys::random().address()
+}
+
+/// What a wallet knows about the PQ ledger: the coins it found and how far it
+/// has looked.
+///
+/// This is the piece that lives in the wallet file. Holding it apart from the
+/// identity is deliberate: the identity is derived and never stored, the coins
+/// are found and cannot be re-derived without a rescan.
+pub struct PqState {
+    pub coins: Vec<PqCoin>,
+    /// Next height to scan. `0` for a wallet that has never synced.
+    pub scanned_height: u64,
+}
+
+impl Default for PqState {
+    fn default() -> Self {
+        PqState {
+            coins: Vec::new(),
+            scanned_height: 0,
+        }
+    }
+}
+
+impl PqState {
+    /// Reads the wallet's PQ state out of its data.
+    ///
+    /// # Postconditions
+    /// - `Ok` for a wallet that has never scanned (an empty set at height 0),
+    ///   and for one whose file predates these fields, which is the same thing.
+    /// - `Err` if a stored record is malformed — a mask or commitment of the
+    ///   wrong shape. Refusing is right: a coin restored with a broken opening
+    ///   would be offered for spending and then fail.
+    pub fn load(data: &WalletData) -> Result<PqState> {
+        let mut coins = Vec::with_capacity(data.pq_coins.len());
+        for record in &data.pq_coins {
+            coins.push(coin_from_record(record)?);
+        }
+        Ok(PqState {
+            coins,
+            scanned_height: data.pq_scanned_height,
+        })
+    }
+
+    /// Writes this state back into the wallet's data, replacing what was there.
+    ///
+    /// # Postconditions
+    /// - `data.pq_coins` holds one record per coin and `pq_scanned_height` is
+    ///   this state's. The caller saves the wallet; this only fills it in.
+    pub fn save(&self, data: &mut WalletData) {
+        data.pq_coins = self.coins.iter().map(record_of).collect();
+        data.pq_scanned_height = self.scanned_height;
+    }
+
+    /// What can be spent, in base units.
+    pub fn balance(&self) -> u64 {
+        balance(&self.coins)
+    }
+
+    /// How many coins back that balance.
+    pub fn coin_count(&self) -> usize {
+        self.coins.len()
+    }
+
+    /// The coins a payment of `amount + fee` could be built from.
+    pub fn covering(&self, amount: u64, fee: u64) -> Option<Vec<&PqCoin>> {
+        let needed = amount.checked_add(fee)?;
+        let total: u64 = self.coins.iter().map(|c| c.value).sum();
+        if total < needed {
+            return None;
+        }
+        Some(self.coins.iter().collect())
+    }
+}
+
+/// What one sync pass did, for a log line or a status call.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SyncReport {
+    pub from: u64,
+    pub to: u64,
+    /// Coins this pass found.
+    pub found: usize,
+    /// Coins it dropped because the chain no longer holds them.
+    pub pruned: usize,
+}
+
+/// Scans the next stretch of PQ payloads and updates `state`.
+///
+/// `fetch` is the node: `lact_blocks` in production, a fixed list of blocks in a
+/// test. Keeping it a parameter is what makes the loop testable without a swarm,
+/// and it is the only thing here that needs a node.
+///
+/// # Postconditions
+/// - Every payload returned is scanned for this wallet's outputs
+///   ([`scan_batch`]); a coin already known by outpoint is not added twice.
+/// - Coins the set no longer holds are dropped, so a spent coin stops being
+///   offered.
+/// - `state.scanned_height` advances to `from + count`, whether or not the
+///   heights held anything, so the next pass starts after them.
+/// - `Err` if the fetch fails or a scanned block cannot be read; nothing else is
+///   rolled back, and a retry of the same range is harmless.
+pub fn sync_into<F>(
+    identity: &PqIdentity,
+    state: &mut PqState,
+    set: &LactUtxoSet,
+    count: u32,
+    fetch: F,
+) -> Result<SyncReport>
+where
+    F: FnOnce(u64, u32) -> Result<Vec<Option<LactBatch>>>,
+{
+    if count == 0 {
+        bail!("a sync pass needs at least one height");
+    }
+    let from = state.scanned_height;
+    let blocks = fetch(from, count)?;
+    if blocks.len() != count as usize {
+        bail!(
+            "asked for {count} PQ blocks from {from}, got {}",
+            blocks.len()
+        );
+    }
+    let mut report = SyncReport {
+        from,
+        to: from + count as u64,
+        ..SyncReport::default()
+    };
+    for (offset, block) in blocks.into_iter().enumerate() {
+        let Some(block) = block else { continue };
+        let height = from + offset as u64;
+        for coin in scan_batch(identity, &block, height)? {
+            if !state.coins.iter().any(|c| c.outpoint == coin.outpoint) {
+                state.coins.push(coin);
+                report.found += 1;
+            }
+        }
+    }
+    let before = state.coins.len();
+    let live: std::collections::HashSet<[u8; 32]> =
+        set.iter().map(|(outpoint, _)| *outpoint).collect();
+    state.coins.retain(|c| live.contains(&c.outpoint));
+    report.pruned = before - state.coins.len();
+    state.scanned_height = report.to;
+    Ok(report)
+}
+
+/// A wallet record as a ledger coin.
+fn coin_from_record(record: &PqCoinRecord) -> Result<PqCoin> {
+    if record.mask.len() != M - D {
+        bail!(
+            "PQ coin {}: mask has {} rows, expected {}",
+            hex::encode(record.outpoint),
+            record.mask.len(),
+            M - D
+        );
+    }
+    let mut mask = [[0u8; MASK_ROW_BYTES]; M - D];
+    for (row, bytes) in record.mask.iter().enumerate() {
+        if bytes.len() != MASK_ROW_BYTES {
+            bail!(
+                "PQ coin {}: mask row {row} is {} bytes, expected {MASK_ROW_BYTES}",
+                hex::encode(record.outpoint),
+                bytes.len()
+            );
+        }
+        mask[row].copy_from_slice(bytes);
+    }
+    let mut commitment: Vec<Poly> = Vec::with_capacity(record.commitment.len());
+    for row in &record.commitment {
+        if row.len() != N {
+            bail!(
+                "PQ coin {}: commitment row is {} coefficients, expected {N}",
+                hex::encode(record.outpoint),
+                row.len()
+            );
+        }
+        let mut poly = [0i64; N];
+        poly.copy_from_slice(row);
+        commitment.push(poly);
+    }
+    Ok(PqCoin {
+        outpoint: record.outpoint,
+        value: record.value,
+        commitment,
+        opening: Opening {
+            value: record.value,
+            mask,
+        },
+        height: record.height,
+    })
+}
+
+/// A ledger coin as a wallet record.
+fn record_of(coin: &PqCoin) -> PqCoinRecord {
+    PqCoinRecord {
+        outpoint: coin.outpoint,
+        value: coin.value,
+        mask: coin.opening.mask.iter().map(|r| r.to_vec()).collect(),
+        commitment: coin.commitment.iter().map(|p| p.to_vec()).collect(),
+        height: coin.height,
+    }
 }
 
 #[cfg(test)]
@@ -573,5 +808,141 @@ mod tests {
         let ticket = migration.mint.mint_ticket().expect("a ticket");
         assert_eq!(ticket.burn, burn_output.commitment);
         assert_eq!(ticket.recipient, migration.note.recipient);
+    }
+
+    /// A wallet file written before the PQ fields existed loads cleanly, and PQ
+    /// coins survive a save and a reload with their openings intact.
+    #[test]
+    fn a_legacy_wallet_file_loads_and_pq_coins_survive_a_reload() {
+        // The shape of a file written before this pass: no `pq_coins`, no
+        // `pq_scanned_height`. `serde(default)` is what makes it load.
+        let legacy = serde_json::json!({ "coins": [], "pending": [] });
+        let mut data: WalletData =
+            serde_json::from_value(legacy).expect("a legacy wallet file loads");
+        let state = PqState::load(&data).expect("a legacy file has no PQ state");
+        assert!(state.coins.is_empty(), "no coins to find");
+        assert_eq!(state.scanned_height, 0, "and it has never scanned");
+        assert_eq!(state.balance(), 0);
+
+        // Now find one, persist it, and reload.
+        let mut rng = TestRng { state: 9_201 };
+        let ctx = context();
+        let me = PqIdentity::from_wallet_seed(&wallet_seed());
+        let (coin, opening) = Coin::create(&ctx, 123_000, &mut rng).expect("coin");
+        let mint = LactTx::coinbase(
+            &ctx,
+            123_000,
+            &PayRef {
+                coin: &coin,
+                opening: &opening,
+                to: &me.address(),
+            },
+            &mut rng,
+        )
+        .expect("coinbase");
+        let batch = LactBatch {
+            batch: Batch::genesis().clone(),
+            txs: vec![mint],
+        };
+        let state = PqState {
+            coins: scan_batch(&me, &batch, 7).expect("scan"),
+            scanned_height: 8,
+        };
+        assert_eq!(state.balance(), 123_000);
+        state.save(&mut data);
+
+        let json = serde_json::to_vec(&data).expect("serialize");
+        let reloaded: WalletData = serde_json::from_slice(&json).expect("reload");
+        let again = PqState::load(&reloaded).expect("PQ state loads");
+        assert_eq!(again.scanned_height, 8, "the watermark survives");
+        assert_eq!(again.coins.len(), 1);
+        assert_eq!(again.coins[0].outpoint, state.coins[0].outpoint);
+        assert_eq!(again.coins[0].value, state.coins[0].value);
+        assert_eq!(
+            again.coins[0].commitment, state.coins[0].commitment,
+            "the commitment rows survive"
+        );
+        assert_eq!(
+            again.coins[0].opening.mask, state.coins[0].opening.mask,
+            "and so does the opening the spend needs"
+        );
+    }
+
+    /// A sync pass walks a range of payloads, counts what it finds, advances the
+    /// watermark, and prunes what the chain no longer holds.
+    #[test]
+    fn a_sync_pass_scans_a_range_and_prunes_what_was_spent() {
+        let mut rng = TestRng { state: 9_202 };
+        let ctx = context();
+        let me = PqIdentity::from_wallet_seed(&wallet_seed());
+        let stranger = PqIdentity::from_wallet_seed(&[5u8; 32]);
+
+        // Three heights: nothing, a coin for us, a coin for someone else.
+        let (coin, opening) = Coin::create(&ctx, 640_000, &mut rng).expect("coin");
+        let mine = LactTx::coinbase(
+            &ctx,
+            640_000,
+            &PayRef {
+                coin: &coin,
+                opening: &opening,
+                to: &me.address(),
+            },
+            &mut rng,
+        )
+        .expect("coinbase");
+        let (their_coin, their_opening) = Coin::create(&ctx, 90_000, &mut rng).expect("coin");
+        let theirs = LactTx::coinbase(
+            &ctx,
+            90_000,
+            &PayRef {
+                coin: &their_coin,
+                opening: &their_opening,
+                to: &stranger.address(),
+            },
+            &mut rng,
+        )
+        .expect("coinbase");
+        let ours_block = LactBatch {
+            batch: Batch::genesis().clone(),
+            txs: vec![mine.clone()],
+        };
+        let theirs_block = LactBatch {
+            batch: Batch::genesis().clone(),
+            txs: vec![theirs],
+        };
+
+        let mut set = LactUtxoSet::new(ctx.clone());
+        set.validate_and_apply(&mine).expect("the mint lands in the set");
+
+        let mut state = PqState::default();
+        let report = sync_into(&me, &mut state, &set, 3, |from, count| {
+            assert_eq!(from, 0, "the pass starts at the watermark");
+            assert_eq!(count, 3);
+            Ok(vec![None, Some(ours_block.clone()), Some(theirs_block)])
+        })
+        .expect("sync");
+
+        assert_eq!((report.from, report.to), (0, 3));
+        assert_eq!(report.found, 1, "only our coin is ours");
+        assert_eq!(state.balance(), 640_000);
+        assert_eq!(state.coin_count(), 1);
+        assert_eq!(state.scanned_height, 3, "the watermark advanced");
+
+        // The next pass starts where the last one stopped.
+        let report = sync_into(&me, &mut state, &set, 1, |from, count| {
+            assert_eq!((from, count), (3, 1));
+            Ok(vec![None])
+        })
+        .expect("sync");
+        assert_eq!(report.found, 0);
+        assert_eq!(state.scanned_height, 4);
+
+        // Once the chain no longer holds the coin, the wallet stops offering it.
+        let empty = LactUtxoSet::new(ctx.clone());
+        let report = sync_into(&me, &mut state, &empty, 1, |_, _| Ok(vec![None]))
+            .expect("sync");
+        assert_eq!(report.pruned, 1, "the spent coin is dropped");
+        assert_eq!(state.balance(), 0);
+        assert_eq!(state.coin_count(), 0);
     }
 }

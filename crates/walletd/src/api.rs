@@ -68,6 +68,29 @@ pub struct Balance {
     pub matures_at: Option<u64>,
 }
 
+/// What the PQ half of this wallet holds.
+///
+/// Separate from [`Balance`] rather than summed into it: a PQ coin is not a
+/// legacy coin, it is spendable only by an ML-DSA key, and a UI that added the
+/// two would tell someone they can send value the legacy send path cannot move.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PqBalance {
+    /// The wallet's `mwpq1…` receive address.
+    pub address: String,
+    /// Sum of PQ coins the chain's set still holds.
+    pub confirmed: u64,
+    pub coin_count: usize,
+    /// How high the wallet has scanned.
+    pub scanned_height: u64,
+    /// The chain height the set describes.
+    pub tip: u64,
+    /// Transactions waiting in the PQ pool, this wallet's and everyone's.
+    pub mempool_txs: usize,
+    /// Set when the node reports its PQ set out of step with the chain; PQ work
+    /// is refused while it is set.
+    pub error: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CoinView {
     pub coin_id: String,
