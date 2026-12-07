@@ -391,6 +391,8 @@ fn advanced(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
 /// The MDW account's unspent coins. Midwimble coins carry any amount, so
 /// there is nothing to defragment; what matters is what holds each one.
 fn mdw_coins(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
+    crate::views::pq::panel(app, ui);
+    ui.add_space(16.0);
     if !m::account_gate(app, ui, ctx) {
         return;
     }

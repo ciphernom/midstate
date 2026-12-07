@@ -9,6 +9,7 @@ pub mod mdw;
 pub mod names;
 pub mod node;
 pub mod onboarding;
+pub mod pq;
 pub mod plans;
 pub mod receive;
 pub mod rent;

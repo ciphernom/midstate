@@ -1,0 +1,185 @@
+//! Post-Quantum Midwimble: the wallet's `mwpq1…` address, what the PQ set
+//! holds, and the two ways value moves — PQ to PQ, and the one-way sweep out of
+//! the legacy pool.
+//!
+//! Two things here are not like the legacy screens and are deliberate. A PQ
+//! transfer has two output slots, so a payment is either the whole balance or it
+//! is refused with a reason rather than quietly losing the change. And the
+//! migration is one-way by construction, so the button asks first and says what
+//! it does — every spendable legacy coin, atomically, into this address, with no
+//! way back.
+
+use std::cell::RefCell;
+
+use eframe::egui::{self, RichText, TextEdit, Ui};
+
+use crate::app::App;
+use crate::bridge::Action;
+use crate::theme::{self, units};
+
+/// The form's state lives with the view: it is scratch, not wallet state, and
+/// nothing about it survives a restart.
+#[derive(Default)]
+struct Form {
+    to: String,
+    amount: String,
+    fee: String,
+    confirm: bool,
+}
+
+thread_local! {
+    static FORM: RefCell<Form> = RefCell::new(Form::default());
+}
+
+/// The panel, wherever it is placed.
+pub fn panel(app: &mut App, ui: &mut Ui) {
+    let ctx = ui.ctx().clone();
+    theme::heading(ui, "Post-Quantum Midwimble");
+
+    // ── Receive ─────────────────────────────────────────────────────────
+    ui.label(
+        RichText::new(
+            "Payments to this address arrive in the PQ set, spendable only by this \
+             wallet's ML-DSA key.",
+        )
+        .small()
+        .color(ui.visuals().weak_text_color()),
+    );
+    ui.add_space(6.0);
+    match app.pq_address.clone() {
+        Some(address) => {
+            ui.horizontal(|ui| {
+                let mut shown = address.clone();
+                ui.add(
+                    TextEdit::singleline(&mut shown)
+                        .desired_width(f32::INFINITY)
+                        .font(egui::TextStyle::Monospace),
+                );
+                if ui.button("Copy").clicked() {
+                    ctx.copy_text(address.clone());
+                    app.pq_notice = "Address copied.".into();
+                }
+            });
+        }
+        None => {
+            ui.label(RichText::new("No PQ address yet — unlock the wallet.").color(ui.visuals().weak_text_color()));
+        }
+    }
+
+    ui.add_space(12.0);
+
+    // ── Balance ─────────────────────────────────────────────────────────
+    match app.pq_balance.clone() {
+        Some(b) => {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Confirmed PQ").strong());
+                ui.label(units(b.confirmed));
+                ui.label(RichText::new(format!("in {} coin(s)", b.coin_count)).color(ui.visuals().weak_text_color()));
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Pending").color(ui.visuals().weak_text_color()));
+                ui.label(format!("{} tx", b.pending_txs));
+                ui.label(RichText::new("Pool").color(ui.visuals().weak_text_color()));
+                ui.label(format!("{}", b.mempool_txs));
+                ui.label(RichText::new("Scanned").color(ui.visuals().weak_text_color()));
+                ui.label(format!("{} / {}", b.scanned_height, b.tip));
+            });
+            if let Some(e) = &b.error {
+                ui.label(RichText::new(format!("PQ set out of step: {e}")).color(egui::Color32::from_rgb(0xE0, 0x6C, 0x6C)));
+            }
+        }
+        None => {
+            ui.label(RichText::new("PQ balance not loaded yet.").color(ui.visuals().weak_text_color()));
+        }
+    }
+
+    ui.add_space(12.0);
+
+    // ── Send ────────────────────────────────────────────────────────────
+    theme::heading(ui, "Send PQ");
+    let mut form = FORM.with(|f| std::mem::take(&mut *f.borrow_mut()));
+    ui.horizontal(|ui| {
+        ui.label("To");
+        ui.add(TextEdit::singleline(&mut form.to).hint_text("mwpq1…").desired_width(560.0));
+    });
+    ui.horizontal(|ui| {
+        ui.label("Amount");
+        ui.add(TextEdit::singleline(&mut form.amount).desired_width(160.0));
+        ui.label("Fee");
+        ui.add(TextEdit::singleline(&mut form.fee).desired_width(100.0));
+        let amount = form.amount.trim().parse::<u64>().unwrap_or(0);
+        let fee = form.fee.trim().parse::<u64>().unwrap_or(0);
+        let ready = form.to.starts_with("mwpq1") && amount > 0;
+        if ui
+            .add_enabled(ready, egui::Button::new("Send"))
+            .on_hover_text(
+                "A PQ transfer has two output slots: it must spend the whole balance.",
+            )
+            .clicked()
+        {
+            app.go(
+                &ctx,
+                Action::PqSend {
+                    to: form.to.trim().to_string(),
+                    amount,
+                    fee,
+                },
+            );
+        }
+    });
+    if !form.amount.trim().is_empty() && form.amount.trim().parse::<u64>().is_err() {
+        ui.label(RichText::new("Amount is not a number.").color(egui::Color32::from_rgb(0xE0, 0x6C, 0x6C)));
+    }
+
+    ui.add_space(12.0);
+
+    // ── Migrate ─────────────────────────────────────────────────────────
+    theme::heading(ui, "Migrate to Post-Quantum");
+    let spendable = app
+        .balance
+        .as_ref()
+        .map(|b| b.confirmed)
+        .unwrap_or(0);
+    ui.label(
+        RichText::new(
+            "Sweeps every spendable legacy MDW coin, atomically, into the address \
+             above. One-way: there is no path back, and no legacy change is kept.",
+        )
+        .small()
+        .color(ui.visuals().weak_text_color()),
+    );
+    ui.add_space(4.0);
+    if spendable == 0 {
+        ui.label(
+            RichText::new("No spendable legacy coins to migrate.").color(ui.visuals().weak_text_color()),
+        );
+    } else if !form.confirm {
+        if ui.button(format!("Migrate {} …", units(spendable))).clicked() {
+            form.confirm = true;
+        }
+    } else {
+        ui.label(
+            RichText::new(format!(
+                "This moves {} into the PQ set. It cannot be undone.",
+                units(spendable)
+            ))
+            .color(egui::Color32::from_rgb(0xE0, 0x6C, 0x6C)),
+        );
+        ui.horizontal(|ui| {
+            if ui.button("Yes, migrate").clicked() {
+                app.go(&ctx, Action::PqMigrate);
+                form.confirm = false;
+            }
+            if ui.button("Cancel").clicked() {
+                form.confirm = false;
+            }
+        });
+    }
+
+    if !app.pq_notice.is_empty() {
+        ui.add_space(10.0);
+        ui.label(RichText::new(app.pq_notice.clone()).color(egui::Color32::from_rgb(0x5C, 0xC9, 0x8A)));
+    }
+
+    FORM.with(|f| *f.borrow_mut() = form);
+}

@@ -13,6 +13,11 @@ use std::sync::{Arc, Mutex};
 pub enum Action {
     LoadStatus,
     LoadBalance,
+    /// The wallet's PQ receive address and what its PQ set holds.
+    LoadPqAddress,
+    LoadPqBalance,
+    PqSend { to: String, amount: u64, fee: u64 },
+    PqMigrate,
     LoadCoins,
     LoadAddresses,
     LoadHistory,
@@ -173,6 +178,12 @@ pub enum Msg {
     Event(WalletEvent),
     Status(WalletStatus),
     Balance(Balance),
+    PqAddress(String),
+    PqBalance(midstate_walletd::api::PqBalance),
+    /// A PQ send was accepted: the mint id, or the transaction id.
+    PqSent,
+    /// The legacy sweep was accepted.
+    PqMigrated,
     Coins(Vec<CoinView>),
     Addresses(Vec<AddressInfo>),
     History(Vec<HistoryView>),
@@ -342,6 +353,8 @@ impl Action {
         Some(match self {
             LoadStatus => LoadStatus,
             LoadBalance => LoadBalance,
+            LoadPqAddress => LoadPqAddress,
+            LoadPqBalance => LoadPqBalance,
             LoadCoins => LoadCoins,
             LoadAddresses => LoadAddresses,
             LoadNames => LoadNames,
@@ -449,6 +462,12 @@ fn perform(
         match action {
             Action::LoadStatus => run!("status", h.status(), Msg::Status),
             Action::LoadBalance => run!("balance", h.balance(), Msg::Balance),
+            Action::LoadPqAddress => run!("pq address", h.pq_address(), Msg::PqAddress),
+            Action::LoadPqBalance => run!("pq balance", h.pq_balance(), Msg::PqBalance),
+            Action::PqSend { to, amount, fee } => {
+                run!("pq send", h.pq_send(to, amount, fee), |_| Msg::PqSent)
+            }
+            Action::PqMigrate => run!("migrate to PQ", h.pq_migrate(), |_| Msg::PqMigrated),
             Action::LoadCoins => run!("coins", h.coins(), Msg::Coins),
             Action::LoadAddresses => run!("addresses", h.addresses(), Msg::Addresses),
             Action::LoadNames => run!("names", h.names(), Msg::Names),
@@ -820,4 +839,23 @@ mod tests {
         assert!(Action::MwbTake { order_id: "o".into() }.read_copy().is_none());
         assert!(Action::Send { to: "a".into(), amount: 1, private: false }.read_copy().is_none());
     }
+
+    /// The PQ reads are reads: two in flight merge, and a send does not.
+    #[test]
+    fn the_pq_reads_merge_like_other_reads() {
+        assert!(Action::LoadPqAddress.read_copy().is_some());
+        assert!(Action::LoadPqBalance.read_copy().is_some());
+        assert!(
+            Action::PqMigrate.read_copy().is_none(),
+            "a migration moves value: it is never merged"
+        );
+        assert!(Action::PqSend {
+            to: "mwpq1abc".into(),
+            amount: 1,
+            fee: 0
+        }
+        .read_copy()
+        .is_none());
+    }
 }
+
