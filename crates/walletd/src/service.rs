@@ -112,6 +112,7 @@ enum Cmd {
         fee: u64,
         resp: oneshot::Sender<Result<[u8; 32]>>,
     },
+    PqMigrate(oneshot::Sender<Result<[u8; 32]>>),
     Coins(oneshot::Sender<Result<Vec<CoinView>>>),
     History(oneshot::Sender<Result<Vec<HistoryView>>>),
     Sends(oneshot::Sender<Vec<SendProgress>>),
@@ -388,6 +389,14 @@ impl WalletdHandle {
     /// coins and hands it to the node.
     pub async fn pq_send(&self, to: String, amount: u64, fee: u64) -> Result<[u8; 32]> {
         ask!(self, PqSend { to: to, amount: amount, fee: fee })
+    }
+    /// Migrates this wallet's spendable legacy coins into its own PQ address.
+    ///
+    /// Sweeps whole coins with no legacy change, so the same call works before
+    /// and after `H_PQ`. Resolves with the mint's id, which is what the PQ
+    /// pending list then tracks.
+    pub async fn pq_migrate(&self) -> Result<[u8; 32]> {
+        ask!(self, PqMigrate)
     }
     pub async fn coins(&self) -> Result<Vec<CoinView>> {
         ask!(self, Coins)
@@ -1200,6 +1209,9 @@ impl Service {
             }
             Cmd::PqSend { to, amount, fee, resp } => {
                 let _ = resp.send(self.pq_send(&to, amount, fee).await);
+            }
+            Cmd::PqMigrate(resp) => {
+                let _ = resp.send(self.pq_migrate().await);
             }
             Cmd::Coins(resp) => {
                 let _ = resp.send(self.coins().await);
@@ -2173,6 +2185,45 @@ impl Service {
         let id = mwb.submit_lact_tx(tx).await?;
         self.pq_pending.insert(id);
         Ok(id)
+    }
+
+    /// Migrates every spendable legacy coin into this wallet's PQ address.
+    ///
+    /// Whole coins, no change: a migration that needed a legacy change output
+    /// would be refused the moment the pool is exit-only, so the sweep is shaped
+    /// to work in both phases. The pair goes to the node as one object — it
+    /// validates and queues both halves or neither.
+    async fn pq_migrate(&mut self) -> Result<[u8; 32]> {
+        let mwb = self
+            .mwb_node
+            .clone()
+            .ok_or_else(|| anyhow!("the midwimble node is not running"))?;
+        let identity = self.pq_identity()?;
+        let tip = mwb.lact_view().tip;
+        let w = self.wallet.as_ref().ok_or_else(|| anyhow!("wallet is locked"))?;
+        let coins: Vec<_> = self
+            .mwb
+            .store
+            .account
+            .coins
+            .iter()
+            .filter(|c| c.spendable_at(tip))
+            .map(|c| c.to_spendable())
+            .collect::<Result<Vec<_>>>()?;
+        if coins.is_empty() {
+            bail!("no spendable legacy coins to migrate");
+        }
+        let mut rng = crate::pq::os_rng();
+        let migration = crate::pq::migrate(&identity, &coins, &mut rng)?;
+        let mint_id = migration
+            .mint
+            .id()
+            .map_err(|e| anyhow!("the mint does not encode: {e}"))?;
+        let _ = w;
+        mwb.submit_migration(migration.burn_tx, migration.mint)
+            .await?;
+        self.pq_pending.insert(mint_id);
+        Ok(mint_id)
     }
 
     async fn balance(&self) -> Result<Balance> {

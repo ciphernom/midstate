@@ -977,4 +977,66 @@ mod tests {
         assert!(retain_pending(&[], &[a]).is_empty(), "nothing of ours");
         assert!(retain_pending(&[a], &[]).is_empty(), "an empty pool settles everything");
     }
+
+    /// A wallet coin migrates into a pair the node's own admission check accepts:
+    /// the submission path, judged by the rule it will be judged by.
+    #[test]
+    fn a_wallet_coin_migrates_into_a_pair_the_node_accepts() {
+        use midwimble::core::lact::migration::{check_bundle, MigrationBundle};
+        use midwimble::core::turnstile::Turnstile;
+        use midwimble::core::types::State;
+
+        let mut rng = TestRng { state: 9_301 };
+        let me = PqIdentity::from_wallet_seed(&wallet_seed());
+
+        // A legacy coin in a chain that holds it, shaped the way a wallet's
+        // account records one.
+        let blinding = random_scalar();
+        let owner_secret = random_scalar();
+        let value = 750_000u64;
+        let commitment = compress(&commit(value, &blinding));
+        let owner_key = compress(&curve25519_dalek::ristretto::RistrettoPoint::mul_base(
+            &owner_secret,
+        ));
+        let output = midwimble::core::mw::transaction::Output {
+            commitment,
+            owner_key,
+            ephemeral_key: owner_key,
+            view_tag: 0,
+            payload: vec![0u8; PAYLOAD_LEN],
+            recovery_commitment: [0u8; 32],
+        };
+        let entry = UtxoEntry {
+            output_hash: output.metadata_hash(),
+            owner_key,
+            recovery_commitment: [0u8; 32],
+            height: 1,
+            coinbase: false,
+        };
+        let mut state = State::genesis();
+        state.utxo_set.insert(utxo_leaf(&commitment, &entry), true);
+        state.utxos.insert(commitment, entry);
+        state.height = 1;
+
+        let coin = Spendable {
+            commitment,
+            value,
+            blinding,
+            owner_secret,
+        };
+        let migration = migrate(&me, std::slice::from_ref(&coin), &mut rng).expect("migrate");
+
+        // What the wallet would hand the node, judged by the node's rule.
+        let bundle = MigrationBundle {
+            burn: migration.burn_tx,
+            mint: migration.mint,
+        };
+        check_bundle(&bundle, &state, &Turnstile::default())
+            .expect("the node accepts the pair a wallet builds");
+        // And the burn it names is the one the mint can be found by.
+        let burn = bundle.burn_commitment().expect("burn commitment");
+        assert_eq!(bundle.value().expect("value"), value);
+        assert_ne!(burn, [0u8; 32]);
+    }
 }
+
