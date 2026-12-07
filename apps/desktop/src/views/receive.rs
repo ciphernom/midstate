@@ -298,6 +298,44 @@ fn receive_mdw(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
         });
     });
 
+    // The post-quantum half of the same account. This address is far longer than
+    // an `mw…` one, so it is shown in full, wrapped, with a copy button — and
+    // deliberately not as a QR code: a code that dense does not scan, and a
+    // shortened one would misrepresent what the address is.
+    theme::panel_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(
+            RichText::new("Your post-quantum MDW address")
+                .font(theme::font_medium(14.0))
+                .color(theme::ink()),
+        );
+        ui.add_space(4.0);
+        theme::hint(
+            ui,
+            "The same wallet's mwpq1… address. Legacy MDW moves into it through the \
+             turnstile: from block 87,000 the legacy pool only pays out, and after \
+             block 130,200 it does not pay at all. Value here is spent with lattice \
+             keys, so a broken elliptic curve does not touch it.",
+        );
+        ui.add_space(6.0);
+        match app.pq_address.clone() {
+            Some(pq) => {
+                ui.add(egui::Label::new(RichText::new(&pq).monospace().size(10.5)).wrap());
+                ui.add_space(4.0);
+                let now = ui.input(|i| i.time);
+                let copied = app.copied_at.map(|t| now - t < 1.5).unwrap_or(false);
+                if ui
+                    .button(if copied { "Copied" } else { "Copy PQ address" })
+                    .clicked()
+                {
+                    ui.ctx().copy_text(pq.clone());
+                    app.copied_at = Some(now);
+                }
+            }
+            None => theme::hint(ui, "Not loaded yet — unlock the wallet and reopen this tab."),
+        }
+    });
+
     theme::heading(ui, "Received");
     let rows: Vec<_> = app.mwb_history.iter().filter(|h| h.incoming).take(10).cloned().collect();
     theme::panel_frame().show(ui, |ui| {
