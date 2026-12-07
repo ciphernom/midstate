@@ -35,6 +35,7 @@ pub mod mwb_node;
 pub mod mwb_trade;
 pub mod mwb_wire;
 pub mod node_host;
+pub mod pq;
 pub mod plans;
 pub mod rental;
 pub mod restore;

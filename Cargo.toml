@@ -109,3 +109,8 @@ exclude = [
     "midstate_relayer_daemon",
     "buildroot",
 ]
+
+# Local development against an unpublished branch: the PQ work lives on
+# midwimble-base's `lact-lab`, so the dependency is pointed at that checkout.
+[patch."https://github.com/ciphernom/midwimble"]
+midwimble = { path = "/home/hermes-build/midwimble-base" }
