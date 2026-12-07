@@ -24,6 +24,11 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     };
     if theme::segmented(ui, &labels, &mut ix) {
         app.coins_tab = [CoinsTab::Holdings, CoinsTab::Housekeeping, CoinsTab::Advanced, CoinsTab::Mdw][ix];
+        if app.coins_tab == CoinsTab::Mdw {
+            // The PQ panel is on this tab; ask for its two reads when it opens.
+            app.go(&ctx, Action::LoadPqAddress);
+            app.go(&ctx, Action::LoadPqBalance);
+        }
         app.error.clear();
         app.coins_notice.clear();
         app.mwb_history_last_poll = 0.0;

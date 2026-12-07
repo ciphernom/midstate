@@ -15,7 +15,8 @@ use eframe::egui::{self, RichText, TextEdit, Ui};
 
 use crate::app::App;
 use crate::bridge::Action;
-use crate::theme::{self, units};
+use crate::theme;
+use crate::views::mdw;
 
 /// The form's state lives with the view: it is scratch, not wallet state, and
 /// nothing about it survives a restart.
@@ -73,7 +74,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
         Some(b) => {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Confirmed PQ").strong());
-                ui.label(units(b.confirmed));
+                ui.label(mdw::mdw(b.confirmed));
                 ui.label(RichText::new(format!("in {} coin(s)", b.coin_count)).color(ui.visuals().weak_text_color()));
             });
             ui.horizontal(|ui| {
@@ -135,10 +136,13 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
 
     // ── Migrate ─────────────────────────────────────────────────────────
     theme::heading(ui, "Migrate to Post-Quantum");
+    // What a migration would sweep is the MDW account's spendable balance — the
+    // legacy pool this wallet holds — not the Midstate balance beside it and not
+    // gMDS units. `mdw::mdw` prints it the way every MDW field does.
     let spendable = app
-        .balance
+        .mwb_account
         .as_ref()
-        .map(|b| b.confirmed)
+        .map(|a| a.spendable)
         .unwrap_or(0);
     ui.label(
         RichText::new(
@@ -154,14 +158,17 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
             RichText::new("No spendable legacy coins to migrate.").color(ui.visuals().weak_text_color()),
         );
     } else if !form.confirm {
-        if ui.button(format!("Migrate {} …", units(spendable))).clicked() {
+        if ui
+            .button(format!("Migrate {} …", mdw::mdw(spendable)))
+            .clicked()
+        {
             form.confirm = true;
         }
     } else {
         ui.label(
             RichText::new(format!(
                 "This moves {} into the PQ set. It cannot be undone.",
-                units(spendable)
+                mdw::mdw(spendable)
             ))
             .color(egui::Color32::from_rgb(0xE0, 0x6C, 0x6C)),
         );

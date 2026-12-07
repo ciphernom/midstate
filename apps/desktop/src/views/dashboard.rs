@@ -344,7 +344,14 @@ fn network_panel(app: &mut App, ui: &mut Ui) {
         });
         row(ui, "height", &units(s.height));
         row(ui, "mempool", &format!("{} waiting", s.mempool));
-        row(ui, "settles after", &format!("{} blocks", s.safe_depth));
+        // `u64::MAX` is the "no bound yet" value, not a depth: printing it would
+        // read as 18 quintillion blocks.
+        let settles = if s.safe_depth == u64::MAX {
+            "—".to_string()
+        } else {
+            format!("{} blocks", s.safe_depth)
+        };
+        row(ui, "settles after", &settles);
 
         if let Some(n) = app.node.clone() {
             let age = theme::now_secs().saturating_sub(n.tip_timestamp);

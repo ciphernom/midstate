@@ -745,6 +745,12 @@ impl App {
             Action::LoadSends,
             Action::LoadMwbAccount,
             Action::LoadMwbHistory,
+            // The PQ half of the wallet: its address and what the set holds.
+            // Loaded with everything else on unlock, restore and reload, which
+            // is what the panel was missing — it only ever asked from a path
+            // that a fresh unlock does not take.
+            Action::LoadPqAddress,
+            Action::LoadPqBalance,
         ] {
             self.go(ctx, a);
         }
@@ -880,10 +886,15 @@ impl App {
             Msg::Balance(b) => self.balance = Some(b),
             Msg::PqAddress(a) => self.pq_address = Some(a),
             Msg::PqBalance(b) => self.pq_balance = Some(b),
-            Msg::PqSent => self.pq_notice = "PQ transfer accepted.".into(),
+            Msg::PqSent => {
+                self.pq_notice = "PQ transfer accepted.".into();
+                self.go(ctx, Action::LoadPqBalance);
+            }
             Msg::PqMigrated => {
                 self.pq_notice =
-                    "Migration accepted: the pair is queued for the next block.".into()
+                    "Migration accepted: the pair is queued for the next block.".into();
+                self.go(ctx, Action::LoadPqBalance);
+                self.go(ctx, Action::LoadMwbAccount);
             }
             Msg::Coins(mut c) => {
                 c.sort_by(|a, b| b.value.cmp(&a.value));
@@ -1008,8 +1019,6 @@ impl App {
                 self.addr_ok = None;
                 self.go(ctx, Action::LoadSends);
                 self.go(ctx, Action::LoadBalance);
-                self.go(ctx, Action::LoadPqAddress);
-                self.go(ctx, Action::LoadPqBalance);
             }
             Msg::RetryOk => self.go(ctx, Action::LoadSends),
             Msg::AddressValid { addr, ok, reason, resolved } => {
@@ -1032,8 +1041,6 @@ impl App {
                 self.go(ctx, Action::LoadBurns);
                 self.go(ctx, Action::LoadSends);
                 self.go(ctx, Action::LoadBalance);
-                self.go(ctx, Action::LoadPqAddress);
-                self.go(ctx, Action::LoadPqBalance);
             }
             Msg::DocumentHashed { path, size, blake3, sha256 } => {
                 self.notary = None;
@@ -1085,22 +1092,16 @@ impl App {
                 );
                 self.go(ctx, Action::LoadSends);
                 self.go(ctx, Action::LoadBalance);
-                self.go(ctx, Action::LoadPqAddress);
-                self.go(ctx, Action::LoadPqBalance);
             }
             Msg::DefragDone(m) => {
                 self.busy = false;
                 self.coins_notice = m;
                 self.go(ctx, Action::LoadSends);
                 self.go(ctx, Action::LoadBalance);
-                self.go(ctx, Action::LoadPqAddress);
-                self.go(ctx, Action::LoadPqBalance);
             }
             Msg::SendAbandoned => {
                 self.go(ctx, Action::LoadSends);
                 self.go(ctx, Action::LoadBalance);
-                self.go(ctx, Action::LoadPqAddress);
-                self.go(ctx, Action::LoadPqBalance);
             }
             Msg::AddressAbandoned(n) => {
                 self.busy = false;
@@ -1165,8 +1166,6 @@ impl App {
                 self.go(ctx, Action::LoadChannels);
                 self.go(ctx, Action::LoadSends);
                 self.go(ctx, Action::LoadBalance);
-                self.go(ctx, Action::LoadPqAddress);
-                self.go(ctx, Action::LoadPqBalance);
             }
             Msg::InvoiceCreated(i) => {
                 self.busy = false;
@@ -1260,8 +1259,6 @@ impl App {
                 self.go(ctx, Action::LoadPlans);
                 self.go(ctx, Action::LoadSends);
                 self.go(ctx, Action::LoadBalance);
-                self.go(ctx, Action::LoadPqAddress);
-                self.go(ctx, Action::LoadPqBalance);
             }
             Msg::PayeeCode(code) => {
                 self.busy = false;
@@ -1277,8 +1274,6 @@ impl App {
                 self.go(ctx, Action::LoadPlans);
                 self.go(ctx, Action::LoadSends);
                 self.go(ctx, Action::LoadBalance);
-                self.go(ctx, Action::LoadPqAddress);
-                self.go(ctx, Action::LoadPqBalance);
             }
             Msg::RentalDone(text) => {
                 self.busy = false;
@@ -1292,8 +1287,6 @@ impl App {
                 self.go(ctx, Action::LoadBonds);
                 self.go(ctx, Action::LoadSends);
                 self.go(ctx, Action::LoadBalance);
-                self.go(ctx, Action::LoadPqAddress);
-                self.go(ctx, Action::LoadPqBalance);
             }
             Msg::BondDone(text) => {
                 self.busy = false;
@@ -1312,8 +1305,6 @@ impl App {
                 self.go(ctx, Action::LoadBonds);
                 self.go(ctx, Action::LoadSends);
                 self.go(ctx, Action::LoadBalance);
-                self.go(ctx, Action::LoadPqAddress);
-                self.go(ctx, Action::LoadPqBalance);
             }
             Msg::DexConfigSaved => {
                 self.busy = false;
@@ -1340,8 +1331,6 @@ impl App {
                 self.busy = false;
                 self.go(ctx, Action::LoadChannels);
                 self.go(ctx, Action::LoadBalance);
-                self.go(ctx, Action::LoadPqAddress);
-                self.go(ctx, Action::LoadPqBalance);
             }
             Msg::MwbAccount(a) => self.mwb_account = Some(a),
             Msg::MwbEnabled => {
@@ -1657,8 +1646,6 @@ impl eframe::App for App {
                 self.go(ctx, Action::LoadRentals);
                 if self.balance.is_none() {
                     self.go(ctx, Action::LoadBalance);
-                self.go(ctx, Action::LoadPqAddress);
-                self.go(ctx, Action::LoadPqBalance);
                 }
             }
         }
