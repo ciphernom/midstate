@@ -86,6 +86,9 @@ pub struct PqBalance {
     pub tip: u64,
     /// Transactions waiting in the PQ pool, this wallet's and everyone's.
     pub mempool_txs: usize,
+    /// Of those, how many this wallet submitted and has not seen settle.
+    #[serde(default)]
+    pub pending_txs: usize,
     /// Set when the node reports its PQ set out of step with the chain; PQ work
     /// is refused while it is set.
     pub error: Option<String>,
@@ -1712,4 +1715,44 @@ pub struct NotaryMark {
     pub time: u64,
     pub value: u64,
     pub label: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The PQ balance view crosses the bridge as JSON, and a client built before
+    /// `pending_txs` existed still reads it.
+    #[test]
+    fn the_pq_balance_view_round_trips_and_stays_compatible() {
+        let view = PqBalance {
+            address: "mwpq1abc".into(),
+            confirmed: 500_000,
+            coin_count: 2,
+            scanned_height: 41,
+            tip: 40,
+            mempool_txs: 3,
+            pending_txs: 1,
+            error: None,
+        };
+        let json = serde_json::to_string(&view).expect("serialize");
+        let back: PqBalance = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back.address, view.address);
+        assert_eq!(back.confirmed, view.confirmed);
+        assert_eq!(back.pending_txs, 1);
+        assert_eq!(back.error, None);
+
+        // A payload from a build without the field.
+        let older = serde_json::json!({
+            "address": "mwpq1abc",
+            "confirmed": 500_000,
+            "coin_count": 2,
+            "scanned_height": 41,
+            "tip": 40,
+            "mempool_txs": 3,
+            "error": null
+        });
+        let back: PqBalance = serde_json::from_value(older).expect("an older client's view loads");
+        assert_eq!(back.pending_txs, 0, "absent means none");
+    }
 }

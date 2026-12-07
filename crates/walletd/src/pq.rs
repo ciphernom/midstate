@@ -490,6 +490,23 @@ impl PqState {
     }
 }
 
+/// Keeps the ids of our own PQ transactions that are still in the pool.
+///
+/// # Postconditions
+/// - Returns the ids in `pending` that `mempool` still holds, in the order they
+///   first appeared. An id the pool no longer has is gone: mined, or evicted,
+///   and either way no longer pending.
+pub fn retain_pending(pending: &[[u8; 32]], mempool: &[[u8; 32]]) -> Vec<[u8; 32]> {
+    let live: std::collections::HashSet<[u8; 32]> = mempool.iter().copied().collect();
+    let mut out: Vec<[u8; 32]> = Vec::with_capacity(pending.len());
+    for id in pending {
+        if live.contains(id) && !out.contains(id) {
+            out.push(*id);
+        }
+    }
+    out
+}
+
 /// What one sync pass did, for a log line or a status call.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SyncReport {
@@ -944,5 +961,20 @@ mod tests {
         assert_eq!(report.pruned, 1, "the spent coin is dropped");
         assert_eq!(state.balance(), 0);
         assert_eq!(state.coin_count(), 0);
+    }
+
+    /// Only our own transactions that the pool still holds count as pending.
+    #[test]
+    fn own_pending_tracks_the_pool() {
+        let a = [1u8; 32];
+        let b = [2u8; 32];
+        let c = [3u8; 32];
+        // Two of ours in the pool, one already gone; and a stranger's id in the
+        // pool that is not ours to report.
+        assert_eq!(retain_pending(&[a, b], &[a, b, c]), vec![a, b]);
+        assert_eq!(retain_pending(&[a, b], &[b]), vec![b], "mined or evicted drops out");
+        assert_eq!(retain_pending(&[a, a, b], &[a, b]), vec![a, b], "no duplicates");
+        assert!(retain_pending(&[], &[a]).is_empty(), "nothing of ours");
+        assert!(retain_pending(&[a], &[]).is_empty(), "an empty pool settles everything");
     }
 }

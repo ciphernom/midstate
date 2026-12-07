@@ -979,6 +979,7 @@ pub fn spawn(
         mwb_node: mwb_node.map(|n| n.handle),
         merge: None,
         mwb: MwbLive::default(),
+        pq_pending: Default::default(),
         eth: Default::default(),
         mwb_last_mds_tip: 0,
         key_job: Default::default(),
@@ -1090,6 +1091,10 @@ struct Service {
     /// Midwimble state: the journal (mirrored in wallet.dat while unlocked)
     /// and what is never journalled (negotiations, the heard book).
     mwb: MwbLive,
+    /// PQ transaction ids this wallet submitted and has not yet seen settle.
+    /// Cleared against the pool each tick: an id the pool no longer holds is
+    /// mined or evicted, and either way it is no longer pending.
+    pq_pending: std::collections::HashSet<[u8; 32]>,
     /// Midstate's tip at the last tick, for views that need no await.
     mwb_last_mds_tip: u64,
     /// MDS <-> ETH trading: the journal (mirrored in wallet.dat while
@@ -2042,6 +2047,45 @@ impl Service {
             .unwrap_or_default()
     }
 
+    /// One PQ sync pass: scan what the node holds beyond our watermark, prune
+    /// what it no longer holds, and save if anything moved.
+    ///
+    /// Bounded per tick (`MAX_LACT_BLOCKS_PER_QUERY` heights) and a no-op once
+    /// caught up, so it costs nothing on a quiet chain and cannot monopolise the
+    /// actor on a busy one.
+    async fn tick_pq(&mut self) -> Result<()> {
+        let Some(mwb) = self.mwb_node.clone() else {
+            return Ok(());
+        };
+        let identity = self.pq_identity()?;
+        let Some(w) = self.wallet.as_mut() else {
+            return Ok(());
+        };
+        let mut state = crate::pq::PqState::load(&w.data)?;
+        let view = mwb.lact_view();
+        let from = state.scanned_height;
+        if from >= view.tip {
+            // Nothing new. Still settle the pending list against the pool.
+            let live: Vec<[u8; 32]> = view.mempool.iter().map(|t| t.id).collect();
+            let own: Vec<[u8; 32]> = self.pq_pending.iter().copied().collect();
+            self.pq_pending = crate::pq::retain_pending(&own, &live).into_iter().collect();
+            return Ok(());
+        }
+        let count = (view.tip - from).min(midwimble::node::MAX_LACT_BLOCKS_PER_QUERY as u64) as u32;
+        let blocks = mwb.lact_blocks(from, count).await?;
+        let report = crate::pq::sync_into(&identity, &mut state, &view.utxos, count, |_, _| {
+            Ok(blocks)
+        })?;
+        if report.found > 0 || report.pruned > 0 {
+            state.save(&mut w.data);
+            w.save()?;
+        }
+        let live: Vec<[u8; 32]> = view.mempool.iter().map(|t| t.id).collect();
+        let own: Vec<[u8; 32]> = self.pq_pending.iter().copied().collect();
+        self.pq_pending = crate::pq::retain_pending(&own, &live).into_iter().collect();
+        Ok(())
+    }
+
     /// The wallet's PQ identity, or why it has none.
     ///
     /// Derived, never stored: the seed is in the wallet file and the identity is
@@ -2072,6 +2116,9 @@ impl Service {
             .filter(|c| view.utxos.iter().any(|(outpoint, _)| *outpoint == c.outpoint))
             .map(|c| c.value)
             .collect();
+        let live_ids: Vec<[u8; 32]> = view.mempool.iter().map(|t| t.id).collect();
+        let own: Vec<[u8; 32]> = self.pq_pending.iter().copied().collect();
+        let pending = crate::pq::retain_pending(&own, &live_ids);
         Ok(crate::api::PqBalance {
             address: identity.address_text(),
             confirmed: confirmed.iter().sum(),
@@ -2079,6 +2126,7 @@ impl Service {
             scanned_height: state.scanned_height,
             tip: view.tip,
             mempool_txs: view.mempool.len(),
+            pending_txs: pending.len(),
             error: view.error.clone(),
         })
     }
@@ -2088,7 +2136,7 @@ impl Service {
     /// The wallet spends every PQ coin it holds: a transfer has two output slots,
     /// so a payment that is not the whole balance needs its change back in a
     /// second transaction, and pretending otherwise would silently lose it.
-    async fn pq_send(&self, to: &str, amount: u64, fee: u64) -> Result<[u8; 32]> {
+    async fn pq_send(&mut self, to: &str, amount: u64, fee: u64) -> Result<[u8; 32]> {
         let identity = self.pq_identity()?;
         let w = self.wallet.as_ref().ok_or_else(|| anyhow!("wallet is locked"))?;
         let state = crate::pq::PqState::load(&w.data)?;
@@ -2122,7 +2170,9 @@ impl Service {
             .map_err(|e| anyhow!("not a PQ address: {e}"))?;
         let mut rng = crate::pq::os_rng();
         let tx = crate::pq::transfer_refs(&identity, &live, &to_addr, amount, fee, &mut rng)?;
-        mwb.submit_lact_tx(tx).await
+        let id = mwb.submit_lact_tx(tx).await?;
+        self.pq_pending.insert(id);
+        Ok(id)
     }
 
     async fn balance(&self) -> Result<Balance> {
@@ -7814,6 +7864,14 @@ impl Service {
         let t = Instant::now();
         self.tick_mwb(status.height).await;
         note_slow("the midwimble tick", t);
+        // The PQ half of the same tick: scan the payloads since the last pass
+        // and persist what was found. Runs beside the legacy scan rather than
+        // inside it, because the two ledgers advance independently.
+        let t = Instant::now();
+        if let Err(e) = self.tick_pq().await {
+            tracing::warn!("PQ tick: {e:#}");
+        }
+        note_slow("the PQ tick", t);
         if status.is_syncing {
             return;
         }
