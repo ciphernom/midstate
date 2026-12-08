@@ -1,6 +1,6 @@
 [package]
 name = "midstate-walletd"
-version = "0.1.0"
+version = "7.1.0"
 edition = "2021"
 description = "Headless wallet service for the Midstate desktop app: owns the wallet file, embeds the full node, and drives the commit→reveal state machines."
 

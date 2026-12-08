@@ -4128,7 +4128,7 @@ dependencies = [
 
 [[package]]
 name = "midstate"
-version = "7.0.0"
+version = "7.1.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4182,7 +4182,7 @@ dependencies = [
 
 [[package]]
 name = "midstate-desktop"
-version = "0.2.0"
+version = "7.1.0"
 dependencies = [
  "anyhow",
  "dirs",
@@ -4208,7 +4208,7 @@ dependencies = [
 
 [[package]]
 name = "midstate-walletd"
-version = "0.1.0"
+version = "7.1.0"
 dependencies = [
  "anyhow",
  "axum 0.8.9",

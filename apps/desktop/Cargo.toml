@@ -1,6 +1,6 @@
 [package]
 name = "midstate-desktop"
-version = "0.2.0"
+version = "7.1.0"
 edition = "2021"
 description = "Midstate Desktop — native full-node wallet (egui). No webview, no npm."
 
