@@ -4240,6 +4240,7 @@ dependencies = [
 [[package]]
 name = "midwimble"
 version = "2.0.2"
+source = "git+https://github.com/ciphernom/midwimble?tag=v2.0.2#b15bd8a94dd1c2f0e6ce8181e2f52af689fd1a50"
 dependencies = [
  "anyhow",
  "argon2",

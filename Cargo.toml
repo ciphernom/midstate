@@ -113,8 +113,3 @@ exclude = [
     "buildroot",
 ]
 
-# v2.0.2 is the release that carries LACT+, so the dependency is pinned to its
-# tag. The patch keeps builds local: it points at a checkout of that same
-# release (`H_PQ = 87_000`), so a build here needs no network fetch.
-[patch."https://github.com/ciphernom/midwimble"]
-midwimble = { path = "/home/hermes-build/midwimble-base" }
