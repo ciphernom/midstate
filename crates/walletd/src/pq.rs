@@ -394,6 +394,21 @@ pub fn migrate(
     })
 }
 
+/// The bundles [`migrate`] is called with: whole spendable coins packed into
+/// groups of at most midwimble's per-block burn cap
+/// ([`midwimble::core::turnstile::MAX_TURNSTILE_BURN_PER_BLOCK`], 100 MDW).
+///
+/// A burn keeps no change and each bundle needs its own block, so the packing
+/// is the whole of the split. A single coin over the cap is refused before
+/// anything is built, naming the one fix that exists: a legacy send-to-self
+/// that divides it, which is only possible before `H_PQ`.
+pub fn migration_bundles(spend: &[Spendable]) -> Result<Vec<Vec<Spendable>>> {
+    midwimble::wallet::pq::migration_chunks(
+        spend,
+        midwimble::core::turnstile::MAX_TURNSTILE_BURN_PER_BLOCK,
+    )
+}
+
 /// A mask for a burn, from the wallet's generator.
 ///
 /// Drawn rather than derived: a burn's mask is public, and two burns of the same
@@ -664,6 +679,56 @@ mod tests {
 
     fn wallet_seed() -> [u8; 32] {
         [7u8; 32]
+    }
+
+    /// A spendable legacy coin, only as far as a migration looks at it.
+    fn spendable(value: u64) -> Spendable {
+        Spendable {
+            commitment: compress(&commit(value, &random_scalar())),
+            value,
+            blinding: random_scalar(),
+            owner_secret: random_scalar(),
+        }
+    }
+
+    /// A balance over one block's burn cap goes out as bundles, and a single
+    /// coin over the cap is refused before anything is built.
+    #[test]
+    fn a_migration_is_split_into_bundles_that_fit_one_block() {
+        let cap = midwimble::core::turnstile::MAX_TURNSTILE_BURN_PER_BLOCK;
+        // 60 + 50 + 40 of a 100 cap: the first coin takes a bundle of its own
+        // (60 + 50 would be over), and the last two fit together.
+        let coins = vec![
+            spendable(cap * 6 / 10),
+            spendable(cap / 2),
+            spendable(cap * 4 / 10),
+        ];
+        let bundles = migration_bundles(&coins).expect("bundles");
+        assert_eq!(bundles.len(), 2, "{} is more than one block", cap * 15 / 10);
+        assert_eq!(bundles[0].len(), 1, "a coin over half the cap takes a bundle alone");
+        assert_eq!(bundles[0][0].value, cap * 6 / 10);
+        assert_eq!(bundles[1].len(), 2, "the two smaller coins share the next");
+        assert_eq!(
+            bundles[1].iter().map(|c| c.value).sum::<u64>(),
+            cap / 2 + cap * 4 / 10
+        );
+        for bundle in &bundles {
+            let sum: u64 = bundle.iter().map(|c| c.value).sum();
+            assert!(sum <= cap, "a bundle is never over the cap: {sum}");
+            assert!(!bundle.is_empty());
+        }
+        // Every coin is placed exactly once.
+        assert_eq!(bundles.iter().map(|b| b.len()).sum::<usize>(), coins.len());
+
+        // A single coin over the cap cannot be migrated, and the error says the
+        // one thing that fixes it.
+        let err = migration_bundles(&[spendable(cap + 1)])
+            .err()
+            .expect("over the cap")
+            .to_string();
+        assert!(err.contains("over the"), "{err}");
+        assert!(err.contains("send-to-self"), "{err}");
+        assert!(err.contains("87000"), "it names the deadline: {err}");
     }
 
     /// The identity is a function of the wallet seed, and says so in its address.

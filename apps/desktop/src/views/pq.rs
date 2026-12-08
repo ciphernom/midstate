@@ -6,8 +6,13 @@
 //! transfer has two output slots, so a payment is either the whole balance or it
 //! is refused with a reason rather than quietly losing the change. And the
 //! migration is one-way by construction, so the button asks first and says what
-//! it does — every spendable legacy coin, atomically, into this address, with no
-//! way back.
+//! it does — every spendable legacy coin, into this address, with no way back.
+//!
+//! A block may burn at most [`midstate_walletd::MIGRATION_CAP`], so a balance
+//! over it cannot go in one block: the wallet packs the coins into bundles of
+//! at most that and submits one burn-and-mint pair per bundle, each waiting for
+//! its own block. The panel says how many before the button is pressed and how
+//! many went out after.
 
 use std::cell::RefCell;
 
@@ -146,30 +151,56 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
         .unwrap_or(0);
     ui.label(
         RichText::new(
-            "Sweeps every spendable legacy MDW coin, atomically, into the address \
-             above. One-way: there is no path back, and no legacy change is kept.",
+            "Sweeps every spendable legacy MDW coin into the address above. One-way: \
+             there is no path back, and no legacy change is kept.",
         )
         .small()
         .color(ui.visuals().weak_text_color()),
     );
+    // A burn keeps no change and a block burns at most the cap, so the number
+    // of bundles is fixed by the coins, not by choice: at least one per cap's
+    // worth, and more when whole coins do not pack exactly.
+    let cap = midstate_walletd::MIGRATION_CAP;
+    let least_bundles = if cap == 0 { 1 } else { spendable.div_ceil(cap) };
+    let many = spendable > cap;
+    if many {
+        ui.label(
+            RichText::new(format!(
+                "Over one block's limit of {}: this goes out as at least {} bundles, one per \
+                 block, each with its own burn and mint.",
+                mdw::mdw(cap),
+                least_bundles
+            ))
+            .small()
+            .color(ui.visuals().weak_text_color()),
+        );
+    }
     ui.add_space(4.0);
     if spendable == 0 {
         ui.label(
             RichText::new("No spendable legacy coins to migrate.").color(ui.visuals().weak_text_color()),
         );
     } else if !form.confirm {
-        if ui
-            .button(format!("Migrate {} …", mdw::mdw(spendable)))
-            .clicked()
-        {
+        let label = if many {
+            format!("Migrate {} in {} bundles …", mdw::mdw(spendable), least_bundles)
+        } else {
+            format!("Migrate {} …", mdw::mdw(spendable))
+        };
+        if ui.button(label).clicked() {
             form.confirm = true;
         }
     } else {
         ui.label(
-            RichText::new(format!(
-                "This moves {} into the PQ set. It cannot be undone.",
-                mdw::mdw(spendable)
-            ))
+            RichText::new(if many {
+                format!(
+                    "This moves {} into the PQ set in at least {} bundles, one per block. It \
+                     cannot be undone.",
+                    mdw::mdw(spendable),
+                    least_bundles
+                )
+            } else {
+                format!("This moves {} into the PQ set. It cannot be undone.", mdw::mdw(spendable))
+            })
             .color(egui::Color32::from_rgb(0xE0, 0x6C, 0x6C)),
         );
         ui.horizontal(|ui| {

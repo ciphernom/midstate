@@ -183,7 +183,8 @@ pub enum Msg {
     /// A PQ send was accepted: the mint id, or the transaction id.
     PqSent,
     /// The legacy sweep was accepted.
-    PqMigrated,
+    /// A migration went out, in as many bundles as a block's burn cap needed.
+    PqMigrated(midstate_walletd::MigrationReport),
     Coins(Vec<CoinView>),
     Addresses(Vec<AddressInfo>),
     History(Vec<HistoryView>),
@@ -467,7 +468,7 @@ fn perform(
             Action::PqSend { to, amount, fee } => {
                 run!("pq send", h.pq_send(to, amount, fee), |_| Msg::PqSent)
             }
-            Action::PqMigrate => run!("migrate to PQ", h.pq_migrate(), |_| Msg::PqMigrated),
+            Action::PqMigrate => run!("migrate to PQ", h.pq_migrate(), Msg::PqMigrated),
             Action::LoadCoins => run!("coins", h.coins(), Msg::Coins),
             Action::LoadAddresses => run!("addresses", h.addresses(), Msg::Addresses),
             Action::LoadNames => run!("names", h.names(), Msg::Names),

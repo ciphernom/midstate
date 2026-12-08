@@ -890,9 +890,23 @@ impl App {
                 self.pq_notice = "PQ transfer accepted.".into();
                 self.go(ctx, Action::LoadPqBalance);
             }
-            Msg::PqMigrated => {
-                self.pq_notice =
-                    "Migration accepted: the pair is queued for the next block.".into();
+            Msg::PqMigrated(r) => {
+                // One bundle is the ordinary case; more than one means the
+                // sweep was over a block's burn cap and went out in pieces,
+                // each waiting for its own block.
+                self.pq_notice = match r.bundles() {
+                    0 => "Migration accepted.".to_string(),
+                    1 => "Migration accepted: the pair is queued for the next block.".to_string(),
+                    n => {
+                        let mints: Vec<String> =
+                            r.mints.iter().map(|m| hex::encode(&m[..4])).collect();
+                        format!(
+                            "Migration accepted in {n} bundles ({}), one per block: {}.",
+                            crate::views::mdw::mdw(r.total),
+                            mints.join(", ")
+                        )
+                    }
+                };
                 self.go(ctx, Action::LoadPqBalance);
                 self.go(ctx, Action::LoadMwbAccount);
             }

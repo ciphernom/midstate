@@ -94,6 +94,27 @@ pub struct PqBalance {
     pub error: Option<String>,
 }
 
+/// What a legacy → PQ migration submitted.
+///
+/// One entry per bundle: a block may burn at most
+/// [`crate::MIGRATION_CAP`] (100 MDW), so a larger sweep goes out as several
+/// independent burn-and-mint pairs, each waiting for its own block.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MigrationReport {
+    /// The mint id of each bundle, in submission order. Its burn is the legacy
+    /// half of the same pair.
+    pub mints: Vec<[u8; 32]>,
+    /// What the bundles move in all.
+    pub total: u64,
+}
+
+impl MigrationReport {
+    /// How many bundles the migration went out as.
+    pub fn bundles(&self) -> usize {
+        self.mints.len()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CoinView {
     pub coin_id: String,

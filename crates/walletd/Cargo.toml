@@ -27,7 +27,7 @@ curve25519-dalek = "4"
 # The MDW leg of MDS <-> MDW swaps, and the midwimble full node walletd embeds
 # beside midstate's (`mwb_node`). Its transactions are built and checked by
 # midwimble's own rules.
-midwimble = { git = "https://github.com/ciphernom/midwimble", tag = "v2.0.0", default-features = false, features = ["node"] }
+midwimble = { git = "https://github.com/ciphernom/midwimble", tag = "v2.0.1", default-features = false, features = ["node"] }
 # The merged-mining endpoint the local pool asks for MDW jobs
 # (`mwb_mining::MergeServer`): the same axum midwimble's own RPC is built on.
 axum = { version = "0.8", default-features = false, features = ["json", "tokio", "http1"] }

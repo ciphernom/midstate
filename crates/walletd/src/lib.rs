@@ -85,8 +85,7 @@ pub fn describe_target(address: &str, script_hex: &str) -> Result<String, String
 }
 
 pub use api::{
-    AddressInfo, Balance, CoinView, HistoryView, MinerBackend, MiningView, NodeInfo, SendProgress,
-    SendStage, SyncStatus, WalletEvent, WalletStatus,
+    AddressInfo, Balance, CoinView, HistoryView, MinerBackend, MigrationReport, MiningView, NodeInfo, SendProgress, SendStage, SyncStatus, WalletEvent, WalletStatus,
 };
 pub use node_host::{start_node, NodeConfig};
 pub use service::{spawn, WalletdHandle};
@@ -95,3 +94,8 @@ pub use service::{spawn, WalletdHandle};
 /// integer units everywhere (matching the bundled explorer). Grouping is a
 /// presentation concern; walletd always speaks u64 units.
 pub const UNIT_NAME: &str = "units";
+
+/// The most one block may burn (midwimble's turnstile cap, re-exported): a
+/// migration moves whole legacy coins with no change, so a sweep larger than
+/// this goes out as several bundles, each in its own block.
+pub const MIGRATION_CAP: u64 = midwimble::core::turnstile::MAX_TURNSTILE_BURN_PER_BLOCK;

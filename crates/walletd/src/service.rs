@@ -112,7 +112,7 @@ enum Cmd {
         fee: u64,
         resp: oneshot::Sender<Result<[u8; 32]>>,
     },
-    PqMigrate(oneshot::Sender<Result<[u8; 32]>>),
+    PqMigrate(oneshot::Sender<Result<MigrationReport>>),
     Coins(oneshot::Sender<Result<Vec<CoinView>>>),
     History(oneshot::Sender<Result<Vec<HistoryView>>>),
     Sends(oneshot::Sender<Vec<SendProgress>>),
@@ -393,9 +393,11 @@ impl WalletdHandle {
     /// Migrates this wallet's spendable legacy coins into its own PQ address.
     ///
     /// Sweeps whole coins with no legacy change, so the same call works before
-    /// and after `H_PQ`. Resolves with the mint's id, which is what the PQ
-    /// pending list then tracks.
-    pub async fn pq_migrate(&self) -> Result<[u8; 32]> {
+    /// and after `H_PQ`. A block may burn at most [`crate::MIGRATION_CAP`], so
+    /// the coins are packed into bundles of at most that and each bundle goes
+    /// out as its own burn-and-mint pair. Resolves with the mint id of every
+    /// bundle, which is what the PQ pending list then tracks.
+    pub async fn pq_migrate(&self) -> Result<MigrationReport> {
         ask!(self, PqMigrate)
     }
     pub async fn coins(&self) -> Result<Vec<CoinView>> {
@@ -2193,7 +2195,7 @@ impl Service {
     /// would be refused the moment the pool is exit-only, so the sweep is shaped
     /// to work in both phases. The pair goes to the node as one object — it
     /// validates and queues both halves or neither.
-    async fn pq_migrate(&mut self) -> Result<[u8; 32]> {
+    async fn pq_migrate(&mut self) -> Result<MigrationReport> {
         let mwb = self
             .mwb_node
             .clone()
@@ -2213,17 +2215,33 @@ impl Service {
         if coins.is_empty() {
             bail!("no spendable legacy coins to migrate");
         }
-        let mut rng = crate::pq::os_rng();
-        let migration = crate::pq::migrate(&identity, &coins, &mut rng)?;
-        let mint_id = migration
-            .mint
-            .id()
-            .map_err(|e| anyhow!("the mint does not encode: {e}"))?;
         let _ = w;
-        mwb.submit_migration(migration.burn_tx, migration.mint)
-            .await?;
-        self.pq_pending.insert(mint_id);
-        Ok(mint_id)
+        // A block burns at most `MIGRATION_CAP`, and a burn keeps no change, so
+        // a coin over it cannot be split by migrating: refuse it up front, with
+        // the fix (a legacy send-to-self before activation), rather than submit
+        // bundles the node would bounce one at a time.
+        let bundles = crate::pq::migration_bundles(&coins)?;
+        let mut rng = crate::pq::os_rng();
+        let mut report = MigrationReport { mints: Vec::with_capacity(bundles.len()), total: 0 };
+        for bundle in &bundles {
+            let migration = crate::pq::migrate(&identity, bundle, &mut rng)?;
+            let mint_id = migration
+                .mint
+                .id()
+                .map_err(|e| anyhow!("the mint does not encode: {e}"))?;
+            report.total = report
+                .total
+                .checked_add(bundle.iter().map(|c| c.value).sum::<u64>())
+                .ok_or_else(|| anyhow!("migration total overflows"))?;
+            // One bundle at a time: each is a separate pair the node queues,
+            // and a failure part-way leaves the earlier ones submitted and
+            // accounted for.
+            mwb.submit_migration(migration.burn_tx, migration.mint)
+                .await?;
+            self.pq_pending.insert(mint_id);
+            report.mints.push(mint_id);
+        }
+        Ok(report)
     }
 
     async fn balance(&self) -> Result<Balance> {
