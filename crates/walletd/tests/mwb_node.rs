@@ -57,3 +57,50 @@ async fn the_midwimble_node_starts_serves_its_explorer_and_its_blocks_scan() {
     assert!(start_mwb_node(cfg).await.is_err());
     h.shutdown();
 }
+
+/// A v2.0.0 database — its PQ set written under the laboratory seed, which
+/// this build refuses — is moved aside on startup: the node comes up on a
+/// fresh chain, keeps its identity, and leaves the refused copy beside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_legacy_lab_seed_database_is_moved_aside_and_the_node_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mwb = dir.path().join("midwimble");
+    std::fs::create_dir_all(&mwb).unwrap();
+    // Exactly the shape midwimble refuses at `Storage::load_lact_utxos`: a
+    // snapshot whose seed is the laboratory one.
+    {
+        let storage = midwimble::storage::Storage::open(&mwb).expect("open the legacy database");
+        storage
+            .save_lact_utxos(&midwimble::core::lact::ledger::LactUtxoSet::lab())
+            .expect("write a lab-seed snapshot");
+    }
+    let cfg = MwbNodeConfig {
+        data_dir: mwb.clone(),
+        p2p_port: 0,
+        bootstrap: Vec::new(),
+        explorer_port: None,
+        midstate_rpc: None,
+    };
+
+    let node = start_mwb_node(cfg).await.expect("the node recovers and starts");
+    let h = node.handle.clone();
+
+    let backup = mwb.join("chain.redb.lab-seed-bak");
+    assert!(backup.is_file(), "the refused database is kept beside the new one");
+    assert!(mwb.join("identity.key").is_file(), "the peer identity is preserved");
+    assert!(h.state().height >= 1, "the fresh chain has its genesis");
+
+    // The moved copy is the refused one: reopened, it still holds the lab-seed
+    // snapshot and is refused by name.
+    let moved = tempfile::tempdir().unwrap();
+    std::fs::copy(&backup, moved.path().join("chain.redb")).unwrap();
+    let refused = match midwimble::storage::Storage::open(moved.path())
+        .and_then(|s| s.load_lact_utxos())
+    {
+        Ok(_) => panic!("the moved database must still refuse to load"),
+        Err(e) => format!("{e:#}"),
+    };
+    assert!(refused.contains("LAB_SEED"), "{refused}");
+
+    h.shutdown();
+}

@@ -17,7 +17,15 @@
 
 use anyhow::{anyhow, Context, Result};
 use midwimble::node::{Node, NodeConfig, NodeHandle};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// midwimble's chain database, the only file a recovery moves
+/// (`Storage::open`: `dir.join("chain.redb")`).
+const CHAIN_DB: &str = "chain.redb";
+/// Where a database this build cannot open is moved: beside it, in the same
+/// directory, so the move is a rename and never a copy that a full disk could
+/// leave half-written.
+const LAB_SEED_BACKUP: &str = "chain.redb.lab-seed-bak";
 
 /// Mainnet seed, from midwimble's network manifest (`scripts/testnet.json`;
 /// the network that opened as the testnet became mainnet in place on
@@ -68,6 +76,80 @@ pub struct MwbNode {
     pub p2p_port: u16,
 }
 
+/// Whether `e` is midwimble refusing to load a PQ snapshot written under
+/// `LAB_SEED` (`Storage::load_lact_utxos`).
+///
+/// A node built before the network parameters were fixed derived its PQ
+/// ledger from the laboratory seed, so the snapshot in its database describes
+/// commitments this chain does not have and no later read repairs it: the
+/// database has to be rebuilt. The match is on the two tokens midwimble's
+/// message carries — `PQ snapshot` and `LAB_SEED` — rather than on the whole
+/// sentence, so a rewording of the explanation around them does not silently
+/// disable the recovery; an unrelated failure carries neither.
+fn is_lab_seed_snapshot_error(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        let message = cause.to_string();
+        message.contains("PQ snapshot") && message.contains("LAB_SEED")
+    })
+}
+
+/// Moves `<data_dir>/chain.redb` aside so the next start builds a fresh chain.
+///
+/// Only the chain database moves: `identity.key` (the peer id this node is
+/// known by) and every wallet file stay where they are, because a database
+/// that cannot verify its PQ set says nothing about either. A previous
+/// recovery's copy is removed first rather than kept beside the new one — it
+/// holds a database as unusable as the one being moved, and a single backup
+/// name keeps "has a recovery already run here?" answerable from `ls`.
+fn backup_lab_seed_chain(data_dir: &Path) -> Result<PathBuf> {
+    let db = data_dir.join(CHAIN_DB);
+    let backup = data_dir.join(LAB_SEED_BACKUP);
+    if let Ok(meta) = backup.symlink_metadata() {
+        // `symlink_metadata`, not `exists`: a stale dangling link must be
+        // removed too, and following it would remove its target instead.
+        let removed = if meta.is_dir() {
+            std::fs::remove_dir_all(&backup)
+        } else {
+            std::fs::remove_file(&backup)
+        };
+        removed.with_context(|| format!("removing the stale {}", backup.display()))?;
+    }
+    std::fs::rename(&db, &backup)
+        .with_context(|| format!("moving {} to {}", db.display(), backup.display()))?;
+    Ok(backup)
+}
+
+/// Runs one node start and, when midwimble refuses the database's `LAB_SEED`
+/// PQ snapshot, moves that database aside and runs the start once more.
+///
+/// Exactly one retry, never a loop: the second attempt opens a database this
+/// build just created, so another refusal is a different fault and reporting
+/// it is more useful than moving files again. A failed move is reported with
+/// the original startup error attached, since that error is the reason the
+/// move was attempted.
+async fn start_after_lab_seed_recovery<F, Fut, T>(data_dir: &Path, mut attempt: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    match attempt().await {
+        Err(e) if is_lab_seed_snapshot_error(&e) => {
+            let backup = backup_lab_seed_chain(data_dir)
+                .with_context(|| format!("recovering from a LAB_SEED database ({e:#})"))?;
+            tracing::warn!(
+                "midwimble: {} holds a PQ snapshot written under the laboratory seed \
+                 (LAB_SEED), which this build cannot verify. Moved it to {} and starting \
+                 with a fresh chain; identity.key and the wallet files are untouched, and \
+                 the node will resync. Original error: {e:#}",
+                data_dir.display(),
+                backup.display()
+            );
+            attempt().await
+        }
+        other => other,
+    }
+}
+
 /// Starts the embedded midwimble node on its own thread. Resolves once the
 /// node has opened its database and identity; sync then runs in the
 /// background, observable through the handle (`info().syncing`,
@@ -116,7 +198,12 @@ pub async fn start_mwb_node(cfg: MwbNodeConfig) -> Result<MwbNode> {
                 }
             };
             rt.block_on(async move {
-                let (node, handle) = match Node::new(config).await {
+                let data_dir = config.data_dir.clone();
+                // Each attempt needs its own `NodeConfig`: `Node::new` takes it
+                // by value, and a retry that reused the consumed one would need
+                // a `Clone` of the node instead of its configuration.
+                let start = move || Node::new(config.clone());
+                let (node, handle) = match start_after_lab_seed_recovery(&data_dir, start).await {
                     Ok(pair) => pair,
                     Err(e) => {
                         let _ = ready_tx.send(Err(e.context(
@@ -175,4 +262,188 @@ async fn serve_explorer(handle: &NodeHandle, port: u16) -> Option<String> {
     });
     tracing::info!("midwimble explorer at {url}");
     Some(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// midwimble's refusal, as `Storage::load_lact_utxos` words it.
+    fn lab_seed_refusal() -> anyhow::Error {
+        anyhow!(
+            "PQ snapshot was written under the laboratory seed (LAB_SEED), but this chain's \
+             parameters come from \"midstate.pq.params.v1\": its commitments would not verify \
+             here. The database is from a build before the network seed was fixed; resync from \
+             a checkpoint instead"
+        )
+    }
+
+    /// A v2.0.0-shaped midwimble directory: the refused database beside the
+    /// identity and wallet files a recovery must leave alone.
+    fn lab_seed_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join(CHAIN_DB), b"a v2.0.0 chain").expect("chain");
+        std::fs::write(dir.path().join("identity.key"), b"this node's peer identity")
+            .expect("identity");
+        std::fs::create_dir(dir.path().join("wallets")).expect("wallets");
+        std::fs::write(dir.path().join("wallets").join("wallet.dat"), b"the wallet file")
+            .expect("wallet");
+        dir
+    }
+
+    #[test]
+    fn the_lab_seed_refusal_is_matched_through_the_startup_context() {
+        let wrapped = lab_seed_refusal().context(
+            "midwimble node startup failed (is another instance using its data dir?)",
+        );
+        assert!(
+            is_lab_seed_snapshot_error(&wrapped),
+            "the context start_mwb_node adds must not hide the cause"
+        );
+        assert!(
+            !is_lab_seed_snapshot_error(&anyhow!(
+                "database belongs to a different network (genesis mismatch)"
+            )),
+            "another refusal keeps its database"
+        );
+        assert!(
+            !is_lab_seed_snapshot_error(&anyhow!("opening /tmp/chain.redb: Address already in use")),
+            "a taken port is not a lab-seed database"
+        );
+    }
+
+    #[test]
+    fn a_recovery_moves_only_the_chain_database() {
+        let dir = lab_seed_dir();
+        // A previous recovery's copy is replaced, not kept beside the new one.
+        std::fs::write(dir.path().join(LAB_SEED_BACKUP), b"an older, equally unusable chain")
+            .expect("stale backup");
+
+        let backup = backup_lab_seed_chain(dir.path()).expect("the database moves");
+
+        assert_eq!(backup, dir.path().join(LAB_SEED_BACKUP));
+        assert_eq!(std::fs::read(&backup).unwrap(), b"a v2.0.0 chain");
+        assert!(!dir.path().join(CHAIN_DB).exists(), "the refused database is out of the way");
+        assert_eq!(
+            std::fs::read(dir.path().join("identity.key")).unwrap(),
+            b"this node's peer identity",
+            "the peer identity survives"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("wallets").join("wallet.dat")).unwrap(),
+            b"the wallet file",
+            "the wallet survives"
+        );
+    }
+
+    #[test]
+    fn a_missing_database_is_reported_rather_than_silently_retried() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let err = backup_lab_seed_chain(dir.path()).expect_err("nothing to move");
+        assert!(format!("{err:#}").contains(CHAIN_DB), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn a_lab_seed_failure_is_retried_once_over_a_fresh_database() {
+        let dir = lab_seed_dir();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let moved_before_retry = Arc::new(AtomicUsize::new(0));
+        let attempt = {
+            let calls = calls.clone();
+            let moved_before_retry = moved_before_retry.clone();
+            let data_dir = dir.path().to_path_buf();
+            move || {
+                let calls = calls.clone();
+                let moved_before_retry = moved_before_retry.clone();
+                let data_dir = data_dir.clone();
+                async move {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        // The first attempt is the one that opens the real,
+                        // refused database.
+                        assert!(data_dir.join(CHAIN_DB).exists());
+                        return Err(lab_seed_refusal());
+                    }
+                    // The retry must find the database already moved: what it
+                    // creates from here is this build's own chain.
+                    if !data_dir.join(CHAIN_DB).exists()
+                        && data_dir.join(LAB_SEED_BACKUP).exists()
+                    {
+                        moved_before_retry.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok("started")
+                }
+            }
+        };
+
+        let started = start_after_lab_seed_recovery(dir.path(), attempt)
+            .await
+            .expect("the retry starts the node");
+
+        assert_eq!(started, "started");
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "one retry, not a loop");
+        assert_eq!(
+            moved_before_retry.load(Ordering::SeqCst),
+            1,
+            "the retry runs after the database has moved"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(LAB_SEED_BACKUP)).unwrap(),
+            b"a v2.0.0 chain"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("identity.key")).unwrap(),
+            b"this node's peer identity"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("wallets").join("wallet.dat")).unwrap(),
+            b"the wallet file"
+        );
+    }
+
+    #[tokio::test]
+    async fn another_failure_is_reported_without_moving_the_database() {
+        let dir = lab_seed_dir();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let attempt = {
+            let calls = calls.clone();
+            move || {
+                let calls = calls.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Err::<(), _>(anyhow!("opening /tmp/chain.redb: Address already in use"))
+                }
+            }
+        };
+
+        let out = start_after_lab_seed_recovery(dir.path(), attempt).await;
+
+        assert!(out.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "no retry for a fault a move cannot fix");
+        assert!(dir.path().join(CHAIN_DB).exists(), "the database stays put");
+        assert!(!dir.path().join(LAB_SEED_BACKUP).exists());
+    }
+
+    #[tokio::test]
+    async fn a_second_lab_seed_refusal_is_reported_not_retried_again() {
+        let dir = lab_seed_dir();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let attempt = {
+            let calls = calls.clone();
+            move || {
+                let calls = calls.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Err::<(), _>(lab_seed_refusal())
+                }
+            }
+        };
+
+        let out = start_after_lab_seed_recovery(dir.path(), attempt).await;
+
+        assert!(out.is_err(), "the second refusal is reported");
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "still one retry, not a loop");
+        assert!(dir.path().join(LAB_SEED_BACKUP).exists(), "the first move happened");
+    }
 }
