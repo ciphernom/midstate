@@ -7489,6 +7489,7 @@ async fn try_apply_orphans(&mut self) {
                             payout_address: addr,
                             worker,
                             midwimble_address: midwimble,
+                            midwimble_pq_address: None,
                         };
                         let control = Arc::new(crate::mining::MinerControl::new(pool, threads, None));
                         tokio::spawn(async move {

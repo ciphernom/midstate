@@ -460,6 +460,10 @@ pub struct AxeConfigRequest {
     /// Optional midwimble address, for a pool that merge-mines midwimble.
     #[serde(default)]
     pub midwimble_address: Option<String>,
+    /// Optional midwimble PQ address, which pays this miner from midwimble
+    /// block 87,000 on.
+    #[serde(default)]
+    pub midwimble_pq_address: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

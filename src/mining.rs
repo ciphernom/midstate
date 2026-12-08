@@ -62,6 +62,8 @@ pub struct PoolSettings {
     pub payout_address: String,
     pub worker: String,
     pub midwimble_address: Option<String>,
+    /// The PQ address to be paid at from midwimble block 87,000 on, if any.
+    pub midwimble_pq_address: Option<String>,
 }
 
 /// How long the stratum client waits, and when it gives up on a pool.
@@ -287,6 +289,11 @@ pub struct MiningConfig {
     /// merge-mines midwimble pays this miner's share of midwimble there.
     #[serde(default)]
     pub midwimble_address: Option<String>,
+    /// Optional midwimble PQ address (`mwpq1…`), sent after it, so the pool
+    /// can pay this miner from midwimble block 87,000 on, when a block's
+    /// reward is one PQ coinbase.
+    #[serde(default)]
+    pub midwimble_pq_address: Option<String>,
 }
 
 pub enum MinedResult {
@@ -637,8 +644,15 @@ async fn session(
     // A pool that merge-mines midwimble reads an optional third
     // parameter: the midwimble address to pay this miner's share to.
     let mut auth_params = vec![serde_json::json!(payout_address), serde_json::json!(settings.worker)];
-    if let Some(mw) = &settings.midwimble_address {
+    // The PQ address follows the legacy one, or stands in for it when that is
+    // all the miner has (the pool keys such a miner by it).
+    if let Some(mw) = settings.midwimble_address.as_ref().or(settings.midwimble_pq_address.as_ref()) {
         auth_params.push(serde_json::json!(mw));
+    }
+    if settings.midwimble_address.is_some() {
+        if let Some(pq) = &settings.midwimble_pq_address {
+            auth_params.push(serde_json::json!(pq));
+        }
     }
     let auth_req = serde_json::json!({
         "id": 1, "method": "mining.authorize", "params": auth_params
@@ -1023,6 +1037,7 @@ mod stratum_tests {
             payout_address: payout.into(),
             worker: "rig".into(),
             midwimble_address: None,
+            midwimble_pq_address: None,
         }
     }
 

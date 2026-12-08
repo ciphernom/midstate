@@ -1540,6 +1540,7 @@ pub async fn axe_save_config(
             // Optional rig name for per-worker pool stats; blank means "default".
             worker: req.worker.clone().filter(|w| !w.trim().is_empty()),
             midwimble_address: req.midwimble_address.clone().filter(|a| !a.trim().is_empty()),
+            midwimble_pq_address: req.midwimble_pq_address.clone().filter(|a| !a.trim().is_empty()),
         }
     };
 
@@ -1597,6 +1598,7 @@ pub async fn axe_get_config() -> Json<serde_json::Value> {
         "pool_address": mining.as_ref().and_then(|m| m.pool_address.clone()),
         "worker": mining.as_ref().and_then(|m| m.worker.clone()),
         "midwimble_address": mining.as_ref().and_then(|m| m.midwimble_address.clone()),
+        "midwimble_pq_address": mining.as_ref().and_then(|m| m.midwimble_pq_address.clone()),
         "configured_freq_mhz": configured_freq_mhz,
         "configured_overvoltage": configured_overvoltage,
         "board": {

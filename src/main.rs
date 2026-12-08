@@ -359,6 +359,11 @@ enum Command {
         /// Midwimble address this pool's midwimble rewards are paid to.
         #[arg(long)]
         midwimble_address: Option<String>,
+        /// This pool's own Midwimble PQ address (`mwpq1…`), which pays its fee
+        /// once midwimble pays PQ only, from block 87,000 on. Needed then for
+        /// the pool's fee to be paid; miners may add one of their own.
+        #[arg(long)]
+        midwimble_pq_address: Option<String>,
         /// Percent of the pool's midwimble fee shared among the co-bonds
         /// signing for it (bonds others locked on its mining key), an even cut
         /// per bond, paid to the midwimble address each was handed in with.
@@ -398,6 +403,11 @@ enum Command {
         /// merge-mines it. Without one, the pool keeps your midwimble share.
         #[arg(long)]
         midwimble_address: Option<String>,
+        /// Midwimble PQ address (mwpq1…) to be paid at from midwimble block
+        /// 87,000 on, when a midwimble block's reward is one PQ coinbase.
+        /// Works alone too: a pool keys a miner that gives only this by it.
+        #[arg(long)]
+        midwimble_pq_address: Option<String>,
         /// Number of CPU hashing threads. 0 uses every detected core.
         #[arg(long, default_value = "0")]
         threads: usize,
@@ -1482,12 +1492,12 @@ async fn main() -> Result<()> {
         Command::Peers { rpc_port, rpc_host } => get_peers(rpc_port, rpc_host).await,
         Command::Keygen { rpc_port, rpc_host } => keygen(rpc_port, rpc_host).await,
         Command::Sync { data_dir, peer, port } => sync_from_genesis(data_dir, peer, port).await,
-        Command::Pool { pool_address, bind_addr, rpc_port, rpc_host, fee, midwimble_fee, share_bits, webrtc_port, midwimble_rpc, midwimble_address, co_bond_reward, co_bond_fee_cut } => {
+        Command::Pool { pool_address, bind_addr, rpc_port, rpc_host, fee, midwimble_fee, share_bits, webrtc_port, midwimble_rpc, midwimble_address, midwimble_pq_address, co_bond_reward, co_bond_fee_cut } => {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let node_rpc_url = format!("http://{}:{}", rpc_host, rpc_port);
                 let co_bonds = midstate::pool::CoBondTerms { reward_percent: co_bond_reward, fee_cut: co_bond_fee_cut };
-                midstate::pool::run_stratum_pool(pool_address, bind_addr, node_rpc_url, fee, midwimble_fee.unwrap_or(fee), share_bits, webrtc_port, midwimble_rpc, midwimble_address, co_bonds).await;
+                midstate::pool::run_stratum_pool(pool_address, bind_addr, node_rpc_url, fee, midwimble_fee.unwrap_or(fee), share_bits, webrtc_port, midwimble_rpc, midwimble_address, midwimble_pq_address, co_bonds).await;
                 Ok(())
             }
             #[cfg(target_arch = "wasm32")]
@@ -1526,7 +1536,7 @@ async fn main() -> Result<()> {
             println!("{done}");
             Ok(())
         }
-        Command::Miner { pool_url, payout_address, worker, midwimble_address, threads, backend, cuda_devices, cuda_walks, dashboard, fallback_pool_url, heat_limit } => {
+        Command::Miner { pool_url, payout_address, worker, midwimble_address, midwimble_pq_address, threads, backend, cuda_devices, cuda_walks, dashboard, fallback_pool_url, heat_limit } => {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 use midstate::core::{cuda_walk, gpu_mining};
@@ -1553,6 +1563,7 @@ async fn main() -> Result<()> {
                     payout_address,
                     worker,
                     midwimble_address,
+                    midwimble_pq_address,
                     threads,
                     heat_limit_c: heat_limit,
                 }

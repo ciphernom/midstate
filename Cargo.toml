@@ -16,6 +16,9 @@ hex = "0.4"
 aes-gcm = "0.10"
 rand_chacha = "0.3"
 blake3 = "1.5"
+# SHAKE256, for the checksum in a midwimble PQ address (`mwpq1…`), the same
+# one midwimble's own `PqAddress::decode` checks.
+sha3 = "0.10"
 argon2 = "0.5"
 rayon = "1.8"
 futures = "0.3"

@@ -834,6 +834,7 @@ mod tests {
             payout_address: "07".repeat(32),
             worker: "rig".into(),
             midwimble_address: None,
+            midwimble_pq_address: None,
             threads: 2,
             heat_limit_c: None,
         }

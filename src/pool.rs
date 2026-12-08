@@ -383,6 +383,18 @@ impl ShareMerkleTree {
 /// Midwimble score per midwimble address (canonical, lowercase).
 const MW_SHARES_TABLE: TableDefinition<&str, u64> = TableDefinition::new("midwimble_shares");
 
+/// Midwimble's PQ activation height: from this block on a midwimble block's
+/// reward is a single PQ coinbase paying one address, so `/merge/job` takes
+/// one `payout_pq` instead of a `payouts` list (midwimble
+/// `core/turnstile.rs`, `Turnstile::exits_only`).
+const MW_PQ_FROM: u64 = 87_000;
+
+/// The `mwpq1…` address each score key wants midwimble paid to from
+/// [`MW_PQ_FROM`] on, canonical. A miner who gave only a PQ address is keyed
+/// by it, and the row is then its own address; one who gave both is keyed by
+/// the legacy address it earns midwimble score under below activation.
+const MW_PQ_TABLE: TableDefinition<&str, &str> = TableDefinition::new("midwimble_pq");
+
 /// Midwimble blocks this pool found, for the dashboard, keyed by when (unix
 /// milliseconds): JSON `{ height, timestamp, payouts: [{ address, weight }],
 /// midstate_block, status }`. `status` is `pending` until the block settles
@@ -548,6 +560,58 @@ pub fn parse_midwimble_address(s: &str) -> Result<String, String> {
         }
     }
     Ok(lower)
+}
+
+/// Characters in a midwimble PQ address: `mwpq1`, then hex of
+/// `version ‖ encapsulation key ‖ verifying key ‖ checksum`
+/// (midwimble `core/lact/stealth.rs`, `PQ_ADDRESS_TEXT_LEN`).
+const MW_PQ_ADDRESS_LEN: usize = 5 + 2 * (1 + 1_184 + 1_952 + 4);
+
+/// Checks a midwimble PQ address the way midwimble decodes one (`mwpq1` plus
+/// lowercase hex of version 1, a 1,184-byte encapsulation key, a 1,952-byte
+/// verifying key, and a 4-byte SHAKE256 checksum) and returns it canonical.
+///
+/// Checking here matters for the same reason as
+/// [`parse_midwimble_address`]: the midwimble node refuses a whole job if it
+/// cannot decode one payout, and from activation the single payout is this
+/// address. A miner also finds out at login rather than never being paid.
+pub fn parse_midwimble_pq_address(s: &str) -> Result<String, String> {
+    const PREFIX: &str = "mwpq1";
+    const BODY: usize = 1 + 1_184 + 1_952;
+
+    let s = s.trim();
+    let body = s
+        .strip_prefix(PREFIX)
+        .ok_or_else(|| "a midwimble PQ address starts with mwpq1".to_string())?;
+    if s.len() != MW_PQ_ADDRESS_LEN {
+        return Err(format!(
+            "a midwimble PQ address is {MW_PQ_ADDRESS_LEN} characters, not {}",
+            s.len()
+        ));
+    }
+    if !body.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
+        return Err("a midwimble PQ address is lowercase hexadecimal after mwpq1".into());
+    }
+    let bytes = hex::decode(body).map_err(|_| "not hexadecimal".to_string())?;
+    if bytes[0] != 1 {
+        return Err("not a version 1 midwimble PQ address".into());
+    }
+    if bytes[BODY..] != pq_address_checksum(&bytes[..BODY]) {
+        return Err("the checksum does not match; one character is mistyped".into());
+    }
+    Ok(format!("{PREFIX}{body}"))
+}
+
+/// Midwimble's PQ address checksum: the first four bytes of
+/// `SHAKE256("midwimble.lact.address.v1" ‖ body)`.
+fn pq_address_checksum(body: &[u8]) -> [u8; 4] {
+    use sha3::digest::{ExtendableOutput, Update, XofReader};
+    let mut hasher = sha3::Shake256::default();
+    hasher.update(b"midwimble.lact.address.v1");
+    hasher.update(body);
+    let mut out = [0u8; 4];
+    hasher.finalize_xof().read(&mut out);
+    out
 }
 
 /// Decodes a lowercase bech32m string (BIP 350) into its prefix and bytes.
@@ -770,6 +834,96 @@ fn allocate<'a>(
     (paid, rest - slots * slot_value)
 }
 
+/// Records the `mwpq1…` address a score key wants midwimble paid to from
+/// [`MW_PQ_FROM`] on.
+fn set_midwimble_pq(db: &Database, key: &str, pq: &str) -> anyhow::Result<()> {
+    let txn = db.begin_write()?;
+    {
+        let mut table = txn.open_table(MW_PQ_TABLE)?;
+        table.insert(key, pq)?;
+    }
+    txn.commit()?;
+    Ok(())
+}
+
+/// Every score key's PQ address, as (score key, `mwpq1…`).
+fn midwimble_pq_entries(db: &Database) -> Vec<(String, String)> {
+    let Ok(txn) = db.begin_read() else { return Vec::new() };
+    let Ok(table) = txn.open_table(MW_PQ_TABLE) else { return Vec::new() };
+    let Ok(rows) = table.iter() else { return Vec::new() };
+    rows.flatten()
+        .map(|(k, v)| (k.value().to_string(), v.value().to_string()))
+        .collect()
+}
+
+/// The one owner a midwimble block pays from [`MW_PQ_FROM`] on.
+#[derive(Clone, Debug, PartialEq)]
+struct PqDraw {
+    /// The score key whose score this block spends; `None` when the winner is
+    /// the pool, paid out of its fee.
+    key: Option<String>,
+    /// The `mwpq1…` address the block pays.
+    address: String,
+    /// The winner's weight out of the eligible total.
+    weight: u64,
+    /// How many owners were in the draw, the pool among them.
+    eligible: usize,
+}
+
+/// Draws the single owner a midwimble block pays from [`MW_PQ_FROM`] on:
+/// weighted by score, over the owners that gave a PQ address, the pool's fee
+/// weight among them, by a seed the pool cannot re-roll (derived from the
+/// midstate and midwimble tips and the score root; see `plan_merge`).
+///
+/// `None` when nobody is eligible: no miner gave a PQ address and the pool
+/// has none or keeps no fee.
+fn pq_draw(
+    fee_percent: f64,
+    pool_pq: Option<&str>,
+    scores: &[(String, u64)],
+    pq: &[(String, String)],
+    seed: &[u8; 32],
+) -> Option<PqDraw> {
+    let mut owners: Vec<(Option<String>, String, u64)> = scores
+        .iter()
+        .filter(|(_, s)| *s > 0)
+        .filter_map(|(key, score)| {
+            let address = match pq.iter().find(|(k, _)| k == key) {
+                Some((_, a)) => a.clone(),
+                // A miner that gave only a PQ address is keyed by it.
+                None if key.starts_with("mwpq1") => key.clone(),
+                None => return None,
+            };
+            Some((Some(key.clone()), address, *score))
+        })
+        .collect();
+    if let Some(address) = pool_pq {
+        let fee = (MW_PAYOUT_SCALE * u128::from(ppm(fee_percent, 999_999)) / 1_000_000) as u64;
+        if fee > 0 {
+            owners.push((None, address.to_string(), fee));
+        }
+    }
+    if owners.is_empty() {
+        return None;
+    }
+    // Sorted so the draw depends only on the weights and the seed; the pool's
+    // own entry has no key and sorts first within its address.
+    owners.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+    let total: u128 = owners.iter().map(|(_, _, w)| u128::from(*w)).sum();
+    if total == 0 {
+        return None;
+    }
+    let eligible = owners.len();
+    let mut pick = u128::from_be_bytes(seed[..16].try_into().expect("32 bytes")) % total;
+    for (key, address, weight) in owners {
+        if pick < u128::from(weight) {
+            return Some(PqDraw { key, address, weight, eligible });
+        }
+        pick -= u128::from(weight);
+    }
+    None
+}
+
 /// What a job's midwimble block pays, as `(address, weight)` out of
 /// [`MW_PAYOUT_SCALE`]: the pool's fee and any rounding to the pool's own
 /// address, and the rest by midwimble score (see [`allocate`]), at most
@@ -783,6 +937,16 @@ fn merge_payouts(
     seed: &[u8; 32],
     co: &CoBondPay,
 ) -> Vec<(String, u64)> {
+    // Scores are keyed by whichever address the miner gave. Below activation a
+    // block can only pay legacy addresses — a PQ one anywhere in the list makes
+    // midwimble refuse the whole job — so those owners wait for activation,
+    // where the draw pays their PQ address instead.
+    let scores: Vec<(String, u64)> = scores
+        .iter()
+        .filter(|(address, _)| address.starts_with("mw1"))
+        .cloned()
+        .collect();
+    let scores = scores.as_slice();
     let (weights, kept) = if co.active() {
         payout_weights(fee_percent, scores, co)
     } else {
@@ -850,6 +1014,26 @@ fn settle_midwimble_scores(db: &Database, paid: &[(String, u64)], restore: bool)
     Ok(())
 }
 
+/// Midwimble's next block height, from the node's `/state` (its tip's height
+/// plus one). The error is a reason, not a refusal: a caller falls back to the
+/// legacy payment shape, which a node on the other side of activation refuses.
+async fn midwimble_next_height(client: &reqwest::Client, rpc: &str) -> Result<u64, String> {
+    let res = client
+        .get(format!("{rpc}/state"))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .map_err(|e| format!("midwimble node unreachable: {e}"))?;
+    let body: serde_json::Value = res
+        .json()
+        .await
+        .map_err(|e| format!("unreadable answer: {e}"))?;
+    body["height"]
+        .as_u64()
+        .map(|height| height + 1)
+        .ok_or_else(|| "the node does not say its height".to_string())
+}
+
 /// The midwimble node's answer to `POST /merge/job`.
 struct MergeJobReply {
     commitment: String,
@@ -875,20 +1059,26 @@ fn parse_merge_pow(job: &serde_json::Value) -> Result<crate::core::types::PowAlg
     }
 }
 
-/// Asks the midwimble node for a block paying `payouts`.
+/// Asks the midwimble node for a block paying `payouts`, or, from activation,
+/// the single PQ address `payout_pq` (midwimble then pays one drawn winner).
 async fn request_merge_job(
     client: &reqwest::Client,
     rpc: &str,
     payouts: &[(String, u64)],
+    payout_pq: Option<&str>,
 ) -> Result<MergeJobReply, String> {
     let payouts: Vec<serde_json::Value> = payouts
         .iter()
         .map(|(address, weight)| serde_json::json!({ "address": address, "weight": weight }))
         .collect();
+    let mut body = serde_json::json!({ "payouts": payouts });
+    if let Some(address) = payout_pq {
+        body["payout_pq"] = serde_json::json!(address);
+    }
     let res = client
         .post(format!("{rpc}/merge/job"))
         .timeout(Duration::from_secs(5))
-        .json(&serde_json::json!({ "payouts": payouts }))
+        .json(&body)
         .send()
         .await
         .map_err(|e| format!("midwimble node unreachable: {e}"))?;
@@ -932,31 +1122,68 @@ async fn plan_merge(
     client: &reqwest::Client,
     rpc: &str,
     pool: &str,
+    pool_pq: Option<&str>,
     fee_percent: f64,
     seed: &[u8; 32],
     pow: crate::core::types::PowAlgo,
     co: &CoBondPay,
 ) -> Result<(String, MergeCommit), String> {
     let scores = midwimble_scores(db);
-    let payouts = merge_payouts(fee_percent, pool, &scores, seed, co);
-    let pool_only = payouts.len() == 1 && payouts[0].0 == pool;
-    let (reply, paid, payouts, note) = match request_merge_job(client, rpc, &payouts).await {
-        Ok(reply) => (reply, scores, payouts, None),
-        Err(e) if pool_only => {
-            tracing::warn!("midwimble job refused ({e}); mining midstate alone");
+    // Which side of midwimble's activation this block is on decides its
+    // shape: from `MW_PQ_FROM` on, the reward is one PQ coinbase paying one
+    // address, and a payout list is not valid there. The node's tip is the
+    // only place to learn it before asking for the job.
+    let next = midwimble_next_height(client, rpc).await;
+    let pq_blocks = matches!(&next, Ok(height) if *height >= MW_PQ_FROM);
+    let (reply, paid, payouts, note) = if pq_blocks {
+        let pq = midwimble_pq_entries(db);
+        let Some(draw) = pq_draw(fee_percent, pool_pq, &scores, &pq, seed) else {
+            let e = format!(
+                "midwimble block {} pays one PQ address, and neither a miner nor this pool \
+                 gave one (--midwimble-pq-address)",
+                next.as_ref().copied().unwrap_or(MW_PQ_FROM)
+            );
+            tracing::warn!("{e}; mining midstate alone");
             return Err(e);
-        }
-        Err(e) => {
-            tracing::warn!("midwimble refused this job's payouts ({e}); paying the pool's own address instead");
-            let fallback = vec![(pool.to_string(), 1)];
-            match request_merge_job(client, rpc, &fallback).await {
-                Ok(reply) => {
-                    let note = format!("the node refused the miners' payouts ({e}), so this block pays the pool's own address");
-                    (reply, Vec::new(), fallback, Some(note))
-                }
-                Err(e) => {
-                    tracing::warn!("midwimble job refused ({e}); mining midstate alone");
-                    return Err(e);
+        };
+        let reply = match request_merge_job(client, rpc, &[], Some(&draw.address)).await {
+            Ok(reply) => reply,
+            Err(e) => {
+                tracing::warn!("midwimble job refused ({e}); mining midstate alone");
+                return Err(e);
+            }
+        };
+        // The block pays one owner, so it spends that owner's score; the pool
+        // is paid out of its fee and spends none.
+        let paid = match &draw.key {
+            Some(key) => vec![(key.clone(), draw.weight)],
+            None => Vec::new(),
+        };
+        let note = draw.key.is_none().then(|| {
+            "no miner gave a midwimble PQ address, so this block pays the pool's own".to_string()
+        });
+        (reply, paid, vec![(draw.address, draw.weight)], note)
+    } else {
+        let payouts = merge_payouts(fee_percent, pool, &scores, seed, co);
+        let pool_only = payouts.len() == 1 && payouts[0].0 == pool;
+        match request_merge_job(client, rpc, &payouts, None).await {
+            Ok(reply) => (reply, scores, payouts, None),
+            Err(e) if pool_only => {
+                tracing::warn!("midwimble job refused ({e}); mining midstate alone");
+                return Err(e);
+            }
+            Err(e) => {
+                tracing::warn!("midwimble refused this job's payouts ({e}); paying the pool's own address instead");
+                let fallback = vec![(pool.to_string(), 1)];
+                match request_merge_job(client, rpc, &fallback, None).await {
+                    Ok(reply) => {
+                        let note = format!("the node refused the miners' payouts ({e}), so this block pays the pool's own address");
+                        (reply, Vec::new(), fallback, Some(note))
+                    }
+                    Err(e) => {
+                        tracing::warn!("midwimble job refused ({e}); mining midstate alone");
+                        return Err(e);
+                    }
                 }
             }
         }
@@ -1587,6 +1814,9 @@ struct PoolState {
     midwimble_rpc: Option<String>,
     /// Where midwimble pays this pool's blocks.
     midwimble_address: Option<String>,
+    /// The pool's own PQ address, which pays its midwimble fee from
+    /// [`MW_PQ_FROM`] on, when it gave one.
+    midwimble_pq_address: Option<String>,
     /// Whether the current job merge-mines midwimble, and why not if it
     /// doesn't, for the dashboard.
     merge_status: RwLock<MergeStatus>,
@@ -2021,6 +2251,7 @@ pub async fn run_stratum_pool(
     webrtc_port: Option<u16>,
     midwimble_rpc: Option<String>,
     midwimble_address: Option<String>,
+    midwimble_pq_address: Option<String>,
     co_bond_terms: CoBondTerms,
 ) {
     tracing::info!("starting stratum pool server");
@@ -2034,6 +2265,7 @@ pub async fn run_stratum_pool(
         let _ = write_txn.open_table(BLOCKS_TABLE).unwrap();
         let _ = write_txn.open_table(PENDING_BLOCKS_TABLE).unwrap();
         let _ = write_txn.open_table(MW_SHARES_TABLE).unwrap();
+        let _ = write_txn.open_table(MW_PQ_TABLE).unwrap();
         let _ = write_txn.open_table(MW_BLOCKS_TABLE).unwrap();
         let _ = write_txn.open_table(MW_PENDING_TABLE).unwrap();
         let _ = write_txn.open_table(CO_BOND_CLAIMS_TABLE).unwrap();
@@ -2092,6 +2324,13 @@ pub async fn run_stratum_pool(
         parse_midwimble_address(&a)
             .unwrap_or_else(|e| panic!("CRITICAL: invalid --midwimble-address ({e})"))
     });
+    // The pool's PQ address takes its midwimble fee from activation on
+    // (`MW_PQ_FROM`); a mistyped one would make every block from there pay
+    // the wrong key, so it is checked at startup like the legacy one.
+    let midwimble_pq_address = midwimble_pq_address.filter(|a| !a.trim().is_empty()).map(|a| {
+        parse_midwimble_pq_address(&a)
+            .unwrap_or_else(|e| panic!("CRITICAL: invalid --midwimble-pq-address ({e})"))
+    });
     match (&midwimble_rpc, &midwimble_address) {
         (Some(rpc), Some(_)) => tracing::info!(
             "merge-mining midwimble against {rpc}; miners are paid in midwimble when they give a midwimble address"
@@ -2117,6 +2356,7 @@ pub async fn run_stratum_pool(
             if u.starts_with("http") { u } else { format!("http://{u}") }
         }),
         midwimble_address,
+        midwimble_pq_address,
         pool_fee_percent,
         midwimble_fee_percent,
         co_bond_terms,
@@ -2544,6 +2784,7 @@ pub async fn run_stratum_pool(
                             &client,
                             mw_rpc,
                             mw_pool,
+                            state_clone.midwimble_pq_address.as_deref(),
                             state_clone.midwimble_fee_percent,
                             &hash(&seed_data),
                             crate::core::types::pow_algo_at(tip_height),
@@ -2786,6 +3027,9 @@ struct HttpTemplateQuery {
     /// The miner's midwimble address, to report its midwimble score.
     #[serde(default)]
     midwimble_address: Option<String>,
+    /// Its PQ address, to pair with the one above from activation on.
+    #[serde(default)]
+    midwimble_pq_address: Option<String>,
 }
 
 /// Who a template request or a share is for.
@@ -2839,13 +3083,37 @@ fn payout_key(address: &str) -> Result<([u8; 32], Option<String>), String> {
     crate::core::types::parse_address_flexible(address).map(|a| (a, None)).map_err(|e| e.to_string())
 }
 
-/// Reads who a request is for from its `address` and `midwimble_address`.
-/// An error is the text to answer with.
-fn resolve_miner(state: &PoolState, address: &str, midwimble: Option<&str>) -> Result<MinerId, String> {
-    let midwimble = match midwimble.map(str::trim).filter(|a| !a.is_empty()) {
+/// Reads who a request is for from its `address`, `midwimble_address` and
+/// `midwimble_pq_address`. An error is the text to answer with.
+///
+/// `midwimble_address` may itself be an `mwpq1…` address (a miner that only
+/// wants midwimble, paid from activation on); then it is also the key its
+/// score is kept under. `midwimble_pq_address` pairs a PQ address with a
+/// legacy one, and is remembered against the score key.
+fn resolve_miner(
+    state: &PoolState,
+    address: &str,
+    midwimble: Option<&str>,
+    midwimble_pq: Option<&str>,
+) -> Result<MinerId, String> {
+    let mut midwimble = match midwimble.map(str::trim).filter(|a| !a.is_empty()) {
         None => None,
+        Some(a) if a.starts_with("mwpq1") => {
+            Some(parse_midwimble_pq_address(a).map_err(|e| format!("Invalid midwimble PQ address: {e}"))?)
+        }
         Some(a) => Some(parse_midwimble_address(a).map_err(|e| format!("Invalid midwimble address: {e}"))?),
     };
+    let midwimble_pq = match midwimble_pq.map(str::trim).filter(|a| !a.is_empty()) {
+        None => None,
+        Some(a) => Some(parse_midwimble_pq_address(a).map_err(|e| format!("Invalid midwimble PQ address: {e}"))?),
+    };
+    if let Some(pq) = &midwimble_pq {
+        // A miner that gave only a PQ address is keyed by it.
+        let key = midwimble.get_or_insert_with(|| pq.clone());
+        if let Err(e) = set_midwimble_pq(&state.db, key, pq) {
+            tracing::warn!("could not record a miner's PQ address: {e}");
+        }
+    }
     let address = address.trim();
     if !address.is_empty() {
         let (midstate, name) = payout_key(address).map_err(|e| format!("Invalid address: {e}"))?;
@@ -2876,7 +3144,12 @@ async fn get_http_template(
     State(state): State<Arc<PoolState>>,
     Query(query): Query<HttpTemplateQuery>,
 ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
-    let miner = match resolve_miner(&state, &query.address, query.midwimble_address.as_deref()) {
+    let miner = match resolve_miner(
+        &state,
+        &query.address,
+        query.midwimble_address.as_deref(),
+        query.midwimble_pq_address.as_deref(),
+    ) {
         Ok(m) => m,
         Err(e) => return (axum::http::StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))),
     };
@@ -3014,6 +3287,9 @@ struct HttpSubmitBody {
     /// Where this share earns midwimble when the pool merge-mines (optional).
     #[serde(default)]
     midwimble_address: Option<String>,
+    /// The PQ address to pair with it, from activation on (optional).
+    #[serde(default)]
+    midwimble_pq_address: Option<String>,
 }
 
 /// Validates a share and renders the transport-neutral result body.
@@ -3027,10 +3303,11 @@ async fn submit_share_payload(
     address: &str,
     worker: Option<&str>,
     midwimble_address: Option<&str>,
+    midwimble_pq_address: Option<&str>,
     job_id: u64,
     nonce_raw: &serde_json::Value,
 ) -> (Option<ShareOutcome>, serde_json::Value) {
-    let miner = match resolve_miner(state, address, midwimble_address) {
+    let miner = match resolve_miner(state, address, midwimble_address, midwimble_pq_address) {
         Ok(m) => m,
         Err(e) => return (None, serde_json::json!({ "accepted": false, "error": e })),
     };
@@ -3139,6 +3416,7 @@ async fn post_http_submit(
         &body.address,
         body.worker.as_deref(),
         body.midwimble_address.as_deref(),
+        body.midwimble_pq_address.as_deref(),
         body.job_id,
         &body.nonce,
     )
@@ -3365,7 +3643,8 @@ async fn handle_pool_stream(
         "get_template" => {
             let address = params.get("address").and_then(|a| a.as_str()).unwrap_or("");
             let midwimble = params.get("midwimble_address").and_then(|a| a.as_str());
-            match resolve_miner(&state, address, midwimble) {
+            let midwimble_pq = params.get("midwimble_pq_address").and_then(|a| a.as_str());
+            match resolve_miner(&state, address, midwimble, midwimble_pq) {
                 Ok(miner) => match build_template_payload(&state, &miner).await {
                     Ok(v) => serde_json::json!({ "ok": true, "data": v }),
                     Err(e) => serde_json::json!({ "ok": false, "error": e }),
@@ -3377,9 +3656,11 @@ async fn handle_pool_stream(
             let address = params.get("address").and_then(|a| a.as_str()).unwrap_or("");
             let worker = params.get("worker").and_then(|w| w.as_str());
             let midwimble = params.get("midwimble_address").and_then(|a| a.as_str());
+            let midwimble_pq = params.get("midwimble_pq_address").and_then(|a| a.as_str());
             let job_id = params.get("job_id").and_then(|j| j.as_u64()).unwrap_or(0);
             let nonce = params.get("nonce").cloned().unwrap_or(serde_json::Value::Null);
-            let (_, body) = submit_share_payload(&state, address, worker, midwimble, job_id, &nonce).await;
+            let (_, body) =
+                submit_share_payload(&state, address, worker, midwimble, midwimble_pq, job_id, &nonce).await;
             serde_json::json!({ "ok": true, "data": body })
         }
         "get_proof" => {
@@ -4365,15 +4646,47 @@ async fn handle_miner(mut socket: TcpStream, state: Arc<PoolState>) -> anyhow::R
                         if let Some(w) = req.params.get(1).and_then(|v| v.as_str()) {
                             if !w.is_empty() { authorized_worker = w.to_string(); }
                         }
-                        // params[2], optional: a midwimble address to be paid
-                        // in midwimble. A bad one refuses the login, so the
-                        // miner finds out now rather than never being paid.
-                        let midwimble = match req.params.get(2).and_then(|v| v.as_str()).map(str::trim) {
-                            None | Some("") => Ok(None),
-                            Some(a) => parse_midwimble_address(a).map(Some),
-                        };
-                        if let Err(e) = &midwimble {
-                            let res = StratumResponse { id: req.id, result: Some(serde_json::json!(false)), error: Some(format!("Invalid midwimble address: {e}")) };
+                        // params[2], optional: where this connection earns
+                        // midwimble. A legacy `mw1…` address, or from
+                        // activation an `mwpq1…` one, which is then also the
+                        // address its score is kept under. params[3], also
+                        // optional: the `mwpq1…` to pair with a legacy
+                        // params[2], so a miner can be paid before and after
+                        // activation without restarting. A bad one refuses the
+                        // login, so the miner finds out now rather than never
+                        // being paid.
+                        let mut midwimble: Option<String> = None;
+                        let mut midwimble_pq: Option<String> = None;
+                        let mut midwimble_error: Option<String> = None;
+                        match req.params.get(2).and_then(|v| v.as_str()).map(str::trim) {
+                            None | Some("") => {}
+                            Some(a) if a.starts_with("mwpq1") => match parse_midwimble_pq_address(a) {
+                                Ok(pq) => {
+                                    midwimble = Some(pq.clone());
+                                    midwimble_pq = Some(pq);
+                                }
+                                Err(e) => midwimble_error = Some(format!("Invalid midwimble PQ address: {e}")),
+                            },
+                            Some(a) => match parse_midwimble_address(a) {
+                                Ok(a) => midwimble = Some(a),
+                                Err(e) => midwimble_error = Some(format!("Invalid midwimble address: {e}")),
+                            },
+                        }
+                        match req.params.get(3).and_then(|v| v.as_str()).map(str::trim) {
+                            None | Some("") => {}
+                            Some(a) => match parse_midwimble_pq_address(a) {
+                                Ok(pq) => {
+                                    // A miner that gave only this one is keyed
+                                    // by it, so it earns midwimble score even
+                                    // before activation can pay it.
+                                    midwimble.get_or_insert_with(|| pq.clone());
+                                    midwimble_pq = Some(pq);
+                                }
+                                Err(e) => midwimble_error = Some(format!("Invalid midwimble PQ address: {e}")),
+                            },
+                        }
+                        if let Some(e) = midwimble_error {
+                            let res = StratumResponse { id: req.id, result: Some(serde_json::json!(false)), error: Some(e) };
                             write_half.write_all(format!("{}\n", serde_json::to_string(&res)?).as_bytes()).await?;
                             continue;
                         }
@@ -4401,7 +4714,15 @@ async fn handle_miner(mut socket: TcpStream, state: Arc<PoolState>) -> anyhow::R
                         // Strip the UI checksum from the miner's address
                         if let Ok((addr_bytes, _)) = payout_key(&address) {
                             authorized_address = Some(addr_bytes);
-                            authorized_midwimble = midwimble.unwrap_or(None);
+                            authorized_midwimble = midwimble;
+                            // Keep the PQ address against the key its score is
+                            // kept under, so a draw from activation can pay it
+                            // without the miner being connected then.
+                            if let (Some(key), Some(pq)) = (&authorized_midwimble, &midwimble_pq) {
+                                if let Err(e) = set_midwimble_pq(&state.db, key, pq) {
+                                    tracing::warn!("could not record a miner's PQ address: {e}");
+                                }
+                            }
                             let res = StratumResponse { id: req.id, result: Some(serde_json::json!(true)), error: None };
                             write_half.write_all(format!("{}\n", serde_json::to_string(&res)?).as_bytes()).await?;
 
@@ -4733,6 +5054,9 @@ mod tests {
         explorer: HashMap<u64, serde_json::Value>,
         /// The height `/state` reports; `None` serves no `/state`.
         tip: Option<u64>,
+        /// The `payout_pq` of each `/merge/job` body, in order (`None` for the
+        /// legacy payout list).
+        pq: Vec<Option<String>>,
     }
     type Shared = Arc<std::sync::Mutex<Mock>>;
 
@@ -4752,6 +5076,7 @@ mod tests {
             let mut m = mock.lock().unwrap();
             let refuse = m.refuse_miners && payouts.iter().any(|(a, _)| *a != pool);
             m.jobs.push(payouts);
+            m.pq.push(body["payout_pq"].as_str().map(str::to_string));
             if refuse {
                 return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "invalid scan key" })));
             }
@@ -4816,7 +5141,7 @@ mod tests {
         settle_midwimble_scores(&db, &[(ALICE.into(), 3), (BOB.into(), 1)], true).unwrap();
 
         let chain = crate::core::types::PowAlgo::Blake3Chain;
-        let (commitment, plan) = plan_merge(&db, &client, &rpc, &pool, 1.0, &[0; 32], chain, &CoBondPay::default()).await.unwrap();
+        let (commitment, plan) = plan_merge(&db, &client, &rpc, &pool, None, 1.0, &[0; 32], chain, &CoBondPay::default()).await.unwrap();
         assert_eq!(commitment, "11".repeat(32));
         assert_eq!(sorted(plan.paid.to_vec()), sorted(vec![(ALICE.into(), 3), (BOB.into(), 1)]));
         let asked: Vec<String> = mock.lock().unwrap().jobs[0].iter().map(|(a, _)| a.clone()).collect();
@@ -4829,22 +5154,165 @@ mod tests {
         // The node refuses the miners' payouts: the job pays the pool alone,
         // as before per-miner payouts, and takes nobody's score.
         mock.lock().unwrap().refuse_miners = true;
-        let (_, plan) = plan_merge(&db, &client, &rpc, &pool, 1.0, &[0; 32], chain, &CoBondPay::default()).await.unwrap();
+        let (_, plan) = plan_merge(&db, &client, &rpc, &pool, None, 1.0, &[0; 32], chain, &CoBondPay::default()).await.unwrap();
         assert!(plan.paid.is_empty());
         assert_eq!(mock.lock().unwrap().jobs.last().unwrap(), &vec![(pool.clone(), 1)]);
         assert_eq!(plan.payouts.to_vec(), vec![(pool.clone(), 1)]);
         assert!(plan.note.as_deref().is_some_and(|n| n.contains("invalid scan key")), "{:?}", plan.note);
 
         // No node at all: no merge-mining this job, and nothing breaks.
-        let refused = plan_merge(&db, &client, "http://127.0.0.1:9", &pool, 1.0, &[0; 32], chain, &CoBondPay::default()).await;
+        let refused = plan_merge(&db, &client, "http://127.0.0.1:9", &pool, None, 1.0, &[0; 32], chain, &CoBondPay::default()).await;
         assert!(refused.as_ref().is_err_and(|e| e.contains("unreachable")), "{:?}", refused.map(|r| r.0));
 
         // A midwimble node that predates Midstate Walk wants the BLAKE3 chain:
         // a Walk job cannot carry its block, so the pool mines midstate alone.
         mock.lock().unwrap().refuse_miners = false;
         let walk = crate::core::types::PowAlgo::Walk;
-        let mismatched = plan_merge(&db, &client, &rpc, &pool, 1.0, &[0; 32], walk, &CoBondPay::default()).await;
+        let mismatched = plan_merge(&db, &client, &rpc, &pool, None, 1.0, &[0; 32], walk, &CoBondPay::default()).await;
         assert!(mismatched.as_ref().is_err_and(|e| e.contains("same one")), "{:?}", mismatched.map(|r| r.0));
+    }
+
+    /// A syntactically valid `mwpq1…` address: version 1, filler keys, and the
+    /// checksum midwimble computes over them.
+    fn pq_address(fill: u8) -> String {
+        let mut body = vec![1u8];
+        body.extend(std::iter::repeat(fill).take(1_184 + 1_952));
+        let checksum = pq_address_checksum(&body);
+        body.extend_from_slice(&checksum);
+        format!("mwpq1{}", hex::encode(body))
+    }
+
+    #[test]
+    fn midwimble_pq_addresses_are_checked_like_the_node_checks_them() {
+        let good = pq_address(7);
+        assert_eq!(good.len(), MW_PQ_ADDRESS_LEN);
+        assert_eq!(parse_midwimble_pq_address(&format!(" {good}\n")), Ok(good.clone()));
+
+        // One mistyped character is caught by the checksum, not decoded into
+        // somebody else's key.
+        let mut bad = good.clone().into_bytes();
+        let last = bad.len() - 1;
+        bad[last] = if bad[last] == b'0' { b'1' } else { b'0' };
+        let bad = String::from_utf8(bad).unwrap();
+        assert!(parse_midwimble_pq_address(&bad).unwrap_err().contains("checksum"), "{bad}");
+
+        // Truncation, a legacy address, and a wrong prefix are all refused.
+        assert!(parse_midwimble_pq_address(&good[..good.len() - 2]).unwrap_err().contains("characters"));
+        assert!(parse_midwimble_pq_address("mwpq1ab").unwrap_err().contains("characters"));
+        assert!(parse_midwimble_pq_address(ALICE).unwrap_err().contains("starts with mwpq1"));
+        assert!(parse_midwimble_pq_address(&good.to_uppercase()).is_err());
+    }
+
+    #[test]
+    fn the_pq_draw_picks_one_owner_by_weight_and_seed() {
+        let (alice, bob) = (ALICE.to_string(), BOB.to_string());
+        let (alice_pq, bob_pq) = (pq_address(1), pq_address(2));
+        let scores = vec![(alice.clone(), 3u64), (bob.clone(), 1u64)];
+        let pq = vec![(alice.clone(), alice_pq.clone()), (bob.clone(), bob_pq.clone())];
+
+        // Deterministic: the same seed and weights pick the same owner.
+        let seed = [7u8; 32];
+        let first = pq_draw(1.0, None, &scores, &pq, &seed).unwrap();
+        assert_eq!(first, pq_draw(1.0, None, &scores, &pq, &seed).unwrap());
+        assert!(first.address == alice_pq || first.address == bob_pq);
+
+        // Weighted: Alice's three points to Bob's one win about three draws in
+        // four.
+        let mut alice_wins = 0;
+        for i in 0..400u32 {
+            let mut seed = [0u8; 32];
+            // In the low bits of the 16 the draw reads, so successive seeds
+            // move the pick through the whole range of weights.
+            seed[12..16].copy_from_slice(&i.to_be_bytes());
+            if pq_draw(0.0, None, &scores, &pq, &seed).unwrap().address == alice_pq {
+                alice_wins += 1;
+            }
+        }
+        assert!((250..=350).contains(&alice_wins), "{alice_wins} of 400");
+
+        // One eligible owner takes every draw, and its score is what it spends.
+        let solo = pq_draw(0.0, None, &scores[..1], &pq, &[9u8; 32]).unwrap();
+        assert_eq!(solo.address, alice_pq);
+        assert_eq!(solo.key.as_deref(), Some(alice.as_str()));
+        assert_eq!((solo.weight, solo.eligible), (3, 1));
+
+        // Nobody gave a PQ address: there is no block to ask for.
+        assert_eq!(pq_draw(0.0, None, &scores, &[], &seed), None);
+        // The pool alone, keeping a fee, is a draw of one that spends no score.
+        let pool_only = pq_draw(1.0, Some(&bob_pq), &[], &[], &seed).unwrap();
+        assert_eq!((pool_only.key, pool_only.address.as_str()), (None, bob_pq.as_str()));
+        assert_eq!(pool_only.eligible, 1);
+    }
+
+    #[tokio::test]
+    async fn a_job_from_activation_pays_one_drawn_pq_winner() {
+        let (_dir, db) = test_db();
+        let pool = pool_mw();
+        let (pool_pq, alice_pq) = (pq_address(9), pq_address(1));
+        let mock: Shared = Default::default();
+        // The next midwimble block is the first with a PQ reward.
+        mock.lock().unwrap().tip = Some(MW_PQ_FROM - 1);
+        let rpc = stand_in_midwimble(pool.clone(), mock.clone()).await;
+        let client = reqwest::Client::new();
+        settle_midwimble_scores(&db, &[(ALICE.into(), 3), (BOB.into(), 1)], true).unwrap();
+        set_midwimble_pq(&db, ALICE, &alice_pq).unwrap();
+
+        let chain = crate::core::types::PowAlgo::Blake3Chain;
+        // No fee, so the draw is Alice's: the only owner with a PQ address.
+        let (commitment, plan) = plan_merge(
+            &db, &client, &rpc, &pool, Some(&pool_pq), 0.0, &[3u8; 32], chain, &CoBondPay::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(commitment, "11".repeat(32));
+        {
+            let m = mock.lock().unwrap();
+            assert!(
+                m.jobs.last().unwrap().is_empty(),
+                "a job from activation asks for no payout list: {:?}",
+                m.jobs.last()
+            );
+            assert_eq!(m.pq.last().unwrap().as_deref(), Some(alice_pq.as_str()));
+        }
+        // The block pays Alice alone and spends her score; Bob's stays.
+        assert_eq!(plan.payouts.to_vec(), vec![(alice_pq.clone(), 3)]);
+        assert_eq!(plan.paid.to_vec(), vec![(ALICE.to_string(), 3)]);
+        assert_eq!(plan.note, None);
+        assert_eq!(plan.height, Some(7));
+
+        // No miner gave a PQ address: the pool's own is the only eligible one,
+        // it spends no score, and the job says why.
+        let (_dir2, db2) = test_db();
+        let (_, plan) = plan_merge(
+            &db2, &client, &rpc, &pool, Some(&pool_pq), 1.0, &[3u8; 32], chain, &CoBondPay::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(plan.payouts.len(), 1);
+        assert_eq!(plan.payouts[0].0, pool_pq);
+        assert!(plan.paid.is_empty(), "the pool's fee is not score");
+        assert!(plan.note.as_deref().is_some_and(|n| n.contains("pays the pool")));
+
+        // Neither the pool nor a miner: there is no block this job can ask for.
+        let (_dir3, db3) = test_db();
+        let none = plan_merge(
+            &db3, &client, &rpc, &pool, None, 0.0, &[3u8; 32], chain, &CoBondPay::default(),
+        )
+        .await;
+        let why = none.as_ref().err().cloned();
+        assert!(why.as_deref().is_some_and(|e| e.contains("pays one PQ address")), "{why:?}");
+
+        // Below activation the shape is unchanged: a payout list, no payout_pq.
+        mock.lock().unwrap().tip = Some(7);
+        let (_, plan) = plan_merge(
+            &db, &client, &rpc, &pool, Some(&pool_pq), 1.0, &[3u8; 32], chain, &CoBondPay::default(),
+        )
+        .await
+        .unwrap();
+        let m = mock.lock().unwrap();
+        assert!(!m.jobs.last().unwrap().is_empty(), "a legacy job pays a list");
+        assert_eq!(m.pq.last().unwrap(), &None);
+        assert!(plan.payouts.iter().any(|(a, _)| a == ALICE), "{:?}", plan.payouts);
     }
 
     #[test]
@@ -4867,6 +5335,7 @@ mod tests {
             current_job: RwLock::new(None),
             job_notifier,
             pool_address: hex::encode([7u8; 32]),
+            midwimble_pq_address: None,
             share_target: [0xff; 32],
             current_tree: RwLock::new(ShareMerkleTree::build(vec![])),
             recent_trees: RwLock::new(VecDeque::new()),
@@ -5318,42 +5787,42 @@ mod tests {
         let state = test_state(db.clone(), "http://127.0.0.1:9".into(), pool_mw());
         let own = hex::encode([5u8; 32]);
 
-        let both = resolve_miner(&state, &own, Some(ALICE)).unwrap();
+        let both = resolve_miner(&state, &own, Some(ALICE), None).unwrap();
         assert_eq!(both, MinerId { midstate: [5; 32], own_midstate: true, midwimble: Some(ALICE.into()) });
         assert_eq!(both.throttle_key(), [5; 32]);
         assert_eq!(both.worker_label(Some("rig")), "rig");
         assert_eq!(both.worker_label(Some("")), "browser");
-        assert_eq!(resolve_miner(&state, &own, Some("  ")).unwrap().midwimble, None);
+        assert_eq!(resolve_miner(&state, &own, Some("  "), None).unwrap().midwimble, None);
 
         // Midwimble only: the pool's own midstate address takes the midstate
         // part, and each such miner is throttled and listed on its own.
-        let alice = resolve_miner(&state, "", Some(&ALICE.to_uppercase())).unwrap();
+        let alice = resolve_miner(&state, "", Some(&ALICE.to_uppercase()), None).unwrap();
         assert_eq!(alice, MinerId { midstate: [7; 32], own_midstate: false, midwimble: Some(ALICE.into()) });
-        let bob = resolve_miner(&state, " ", Some(BOB)).unwrap();
+        let bob = resolve_miner(&state, " ", Some(BOB), None).unwrap();
         assert_ne!(alice.throttle_key(), bob.throttle_key());
         assert_ne!(alice.throttle_key(), [7; 32]);
         assert_eq!(alice.worker_label(Some("rig")), format!("{}…{}", &ALICE[..12], &ALICE[ALICE.len() - 6..]));
 
-        assert!(resolve_miner(&state, "", None).unwrap_err().contains("a midstate address, a midwimble address, or both"));
-        assert!(resolve_miner(&state, "", Some("mw1nonsense")).unwrap_err().starts_with("Invalid midwimble address"));
-        assert!(resolve_miner(&state, "zz", Some(ALICE)).unwrap_err().starts_with("Invalid address"));
+        assert!(resolve_miner(&state, "", None, None).unwrap_err().contains("a midstate address, a midwimble address, or both"));
+        assert!(resolve_miner(&state, "", Some("mw1nonsense"), None).unwrap_err().starts_with("Invalid midwimble address"));
+        assert!(resolve_miner(&state, "zz", Some(ALICE), None).unwrap_err().starts_with("Invalid address"));
 
         // A pool that doesn't merge-mine would pay such a miner nothing.
         let solo = test_state_with(db, None, None);
-        assert!(resolve_miner(&solo, "", Some(ALICE)).unwrap_err().contains("doesn't merge-mine"));
-        assert!(resolve_miner(&solo, &own, None).is_ok());
+        assert!(resolve_miner(&solo, "", Some(ALICE), None).unwrap_err().contains("doesn't merge-mine"));
+        assert!(resolve_miner(&solo, &own, None, None).is_ok());
     }
 
     #[test]
     fn a_payout_name_is_credited_under_its_key_and_paid_where_it_resolves() {
         let (_dir, db) = test_db();
         let state = test_state(db.clone(), "http://127.0.0.1:9".into(), pool_mw());
-        let m = resolve_miner(&state, " Nick.MDS ", None).unwrap();
+        let m = resolve_miner(&state, " Nick.MDS ", None, None).unwrap();
         assert_eq!(m.midstate, name_key("nick"));
         assert!(m.own_midstate);
         assert_eq!(payout_names(&db).get(&name_key("nick")).map(String::as_str), Some("nick"), "known as a name before any score");
         assert_ne!(name_key("nick"), name_key("nicky"));
-        assert!(resolve_miner(&state, "-x-.mds", None).unwrap_err().starts_with("Invalid address"));
+        assert!(resolve_miner(&state, "-x-.mds", None, None).unwrap_err().starts_with("Invalid address"));
 
         // The wallet's rules, read off the node's GET /name.
         let at = crate::core::types::encode_address_with_checksum(&[3; 32]);
@@ -5391,7 +5860,7 @@ mod tests {
         let state = test_state(db.clone(), "http://127.0.0.1:9".into(), pool_mw());
         serve_merged_job(&state, 1).await;
 
-        let (outcome, body) = submit_share_payload(&state, "", Some("rig"), Some(ALICE), 1, &serde_json::json!("11")).await;
+        let (outcome, body) = submit_share_payload(&state, "", Some("rig"), Some(ALICE), None, 1, &serde_json::json!("11")).await;
         assert!(matches!(outcome, Some(ShareOutcome::Accepted { is_block: false })), "{body}");
         assert_eq!(body["score"], serde_json::Value::Null, "it has no midstate score of its own");
         assert_eq!(body["midwimble_score"], 1);
@@ -5401,21 +5870,21 @@ mod tests {
         // Each such miner is throttled by its midwimble address, not by the
         // pool's midstate address that all of them share: ALICE submitting
         // too fast doesn't hold BOB up.
-        let alice = resolve_miner(&state, "", Some(ALICE)).unwrap().throttle_key();
+        let alice = resolve_miner(&state, "", Some(ALICE), None).unwrap().throttle_key();
         assert!(state.http_throttle.read().await.contains_key(&alice));
         assert!(!state.http_throttle.read().await.contains_key(&[7; 32]));
         state.http_throttle.write().await.insert(alice, std::time::Instant::now());
-        let (outcome, body) = submit_share_payload(&state, "", None, Some(ALICE), 1, &serde_json::json!("13")).await;
+        let (outcome, body) = submit_share_payload(&state, "", None, Some(ALICE), None, 1, &serde_json::json!("13")).await;
         assert!(outcome.is_none() && body["reason"] == "throttled", "{body}");
-        let (outcome, body) = submit_share_payload(&state, "", None, Some(BOB), 1, &serde_json::json!("12")).await;
+        let (outcome, body) = submit_share_payload(&state, "", None, Some(BOB), None, 1, &serde_json::json!("12")).await;
         assert!(matches!(outcome, Some(ShareOutcome::Accepted { .. })), "{body}");
 
         // A miner naming both addresses earns in both and is told both scores.
         let own = hex::encode([5u8; 32]);
-        let (_, body) = submit_share_payload(&state, &own, None, Some(BOB), 1, &serde_json::json!("14")).await;
+        let (_, body) = submit_share_payload(&state, &own, None, Some(BOB), None, 1, &serde_json::json!("14")).await;
         assert_eq!((body["score"].as_u64(), body["midwimble_score"].as_u64()), (Some(1), Some(2)), "{body}");
         tokio::time::sleep(HTTP_MIN_SUBMIT_INTERVAL + Duration::from_millis(20)).await;
-        let (_, body) = submit_share_payload(&state, &own, None, None, 1, &serde_json::json!("15")).await;
+        let (_, body) = submit_share_payload(&state, &own, None, None, None, 1, &serde_json::json!("15")).await;
         assert_eq!((body["score"].as_u64(), &body["midwimble_score"]), (Some(2), &serde_json::Value::Null), "{body}");
         assert_eq!(miner_score(&state, &[7; 32]).await, 2, "and BOB's midwimble-only share went to the pool too");
 
@@ -5430,11 +5899,11 @@ mod tests {
         let (_dir, db) = test_db();
         let state = test_state_with(db, None, None);
         serve_merged_job(&state, 1).await;
-        let (outcome, body) = submit_share_payload(&state, "", None, Some(ALICE), 1, &serde_json::json!("11")).await;
+        let (outcome, body) = submit_share_payload(&state, "", None, Some(ALICE), None, 1, &serde_json::json!("11")).await;
         assert!(outcome.is_none() && body["error"].as_str().unwrap().contains("doesn't merge-mine"), "{body}");
         let (status, _) = get_http_template(
             State(state.clone()),
-            Query(HttpTemplateQuery { address: String::new(), midwimble_address: Some(ALICE.into()) }),
+            Query(HttpTemplateQuery { address: String::new(), midwimble_address: Some(ALICE.into()), midwimble_pq_address: None }),
         )
         .await;
         assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
@@ -5450,7 +5919,7 @@ mod tests {
 
         let (status, Json(t)) = get_http_template(
             State(state.clone()),
-            Query(HttpTemplateQuery { address: String::new(), midwimble_address: Some(ALICE.into()) }),
+            Query(HttpTemplateQuery { address: String::new(), midwimble_address: Some(ALICE.into()), midwimble_pq_address: None }),
         )
         .await;
         assert_eq!(status, axum::http::StatusCode::OK, "{t}");
@@ -5467,7 +5936,7 @@ mod tests {
         let why = "midwimble's next block takes the walk proof of work and this job's takes blake3-chain";
         *state.merge_status.write().await = MergeStatus::of_job(None, Some(why), 9);
         state.current_job.write().await.as_mut().unwrap().midwimble = None;
-        let own = resolve_miner(&state, &hex::encode([5u8; 32]), None).unwrap();
+        let own = resolve_miner(&state, &hex::encode([5u8; 32]), None, None).unwrap();
         let t = build_template_payload(&state, &own).await.unwrap();
         assert_eq!(t["shares_recorded"], 0);
         assert_eq!(t["midwimble"]["active"], false);

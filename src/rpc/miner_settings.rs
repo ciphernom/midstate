@@ -37,6 +37,10 @@ pub struct MinerSettings {
     pub worker: String,
     #[serde(default)]
     pub midwimble_address: Option<String>,
+    /// A midwimble PQ address (`mwpq1…`), so a merge-mining pool can pay this
+    /// miner from block 87,000 on, when a midwimble block pays one PQ coinbase.
+    #[serde(default)]
+    pub midwimble_pq_address: Option<String>,
     /// CPU threads (0: every core).
     #[serde(default)]
     pub threads: usize,
@@ -101,7 +105,18 @@ impl MinerSettings {
             w => w.to_string(),
         };
         let midwimble_address = match self.midwimble_address.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+            Some(a) if a.starts_with("mwpq1") => Some(
+                crate::pool::parse_midwimble_pq_address(a)
+                    .map_err(|e| format!("Midwimble PQ address: {e}"))?,
+            ),
             Some(a) => Some(crate::pool::parse_midwimble_address(a).map_err(|e| format!("Midwimble address: {e}"))?),
+            None => None,
+        };
+        let midwimble_pq_address = match self.midwimble_pq_address.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+            Some(a) => Some(
+                crate::pool::parse_midwimble_pq_address(a)
+                    .map_err(|e| format!("Midwimble PQ address: {e}"))?,
+            ),
             None => None,
         };
         let cores = crate::mining::cores();
@@ -123,6 +138,7 @@ impl MinerSettings {
             payout_address,
             worker,
             midwimble_address,
+            midwimble_pq_address,
             threads: self.threads,
             heat_limit_c: self.heat_limit_c,
         })
@@ -136,6 +152,7 @@ impl MinerSettings {
             payout_address: self.payout_address.clone(),
             worker: self.worker.clone(),
             midwimble_address: self.midwimble_address.clone(),
+            midwimble_pq_address: self.midwimble_pq_address.clone(),
         }
     }
 
@@ -148,6 +165,7 @@ impl MinerSettings {
             payout_address: p.payout_address,
             worker: p.worker,
             midwimble_address: p.midwimble_address,
+            midwimble_pq_address: p.midwimble_pq_address,
             threads: control.threads().want,
             heat_limit_c: control.heat_limit(),
         }
@@ -226,6 +244,7 @@ mod tests {
             payout_address: "07".repeat(32),
             worker: "rig".into(),
             midwimble_address: Some(MW.into()),
+            midwimble_pq_address: None,
             threads: 0,
             heat_limit_c: None,
         }
