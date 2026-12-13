@@ -132,6 +132,10 @@ pub struct MiningState {
 pub struct MdwMining {
     /// `mw1…`, or `None` without an MDW account.
     pub address: Option<String>,
+    /// The wallet's `mwpq1…` address: from `H_PQ` a midwimble block's whole
+    /// reward is one PQ coinbase paying it, so a run without it would merge-mine
+    /// blocks that pay nobody.
+    pub pq_address: Option<String>,
     /// `host:port` of walletd's merge endpoint, for the local pool only.
     pub merge_rpc: Option<String>,
     /// The `midstate` binary predates MDW mining, so this run left MDW out.
@@ -185,30 +189,48 @@ impl MdwMining {
             self.merge_rpc = None;
             self.outdated = true;
         }
+        // The PQ payout flag is newer than the merge endpoint's: a binary that
+        // predates it still merge-mines, but from `H_PQ` it can only build a
+        // block paying nobody, so the address is left out rather than passed to
+        // a pool that would refuse it.
+        if self.pq_address.is_some() && !takes(binary, "pool", "--midwimble-pq-address").await {
+            tracing::warn!("{} predates PQ MDW payouts; mining without a PQ address", binary.display());
+            self.pq_address = None;
+        }
         self
     }
 
     /// `midstate pool` arguments: merge-mine against the endpoint, paying
-    /// the pool's own MDW share to this wallet (a solo pool takes no fee).
+    /// the pool's own MDW share to this wallet (a solo pool takes no fee), and
+    /// naming the PQ address a block pays from `H_PQ` on.
     pub fn pool_args(&self) -> Vec<String> {
-        match (&self.merge_rpc, &self.address) {
+        let mut args = match (&self.merge_rpc, &self.address) {
             (Some(rpc), Some(addr)) => vec![
                 "--midwimble-rpc".into(),
                 rpc.clone(),
                 "--midwimble-address".into(),
                 addr.clone(),
             ],
-            _ => Vec::new(),
+            _ => return Vec::new(),
+        };
+        if let Some(pq) = &self.pq_address {
+            args.push("--midwimble-pq-address".into());
+            args.push(pq.clone());
         }
+        args
     }
 
     /// `midstate miner` arguments: this wallet's MDW address, for any pool
-    /// that merge-mines.
+    /// that merge-mines, and its PQ address so the pool draws that block's
+    /// owner from it.
     pub fn miner_args(&self) -> Vec<String> {
-        match &self.address {
-            Some(addr) => vec!["--midwimble-address".into(), addr.clone()],
-            None => Vec::new(),
+        let Some(addr) = &self.address else { return Vec::new() };
+        let mut args = vec!["--midwimble-address".into(), addr.clone()];
+        if let Some(pq) = &self.pq_address {
+            args.push("--midwimble-pq-address".into());
+            args.push(pq.clone());
         }
+        args
     }
 }
 
@@ -778,6 +800,37 @@ mod tests {
         );
     }
 
+    /// From `H_PQ` a block pays one PQ coinbase, so the pool and the hasher are
+    /// both told the wallet's `mwpq1…` address.
+    #[test]
+    fn the_pq_address_rides_beside_the_legacy_one() {
+        let both = MdwMining {
+            address: Some("mw1abc".into()),
+            pq_address: Some("mwpq1def".into()),
+            merge_rpc: Some("127.0.0.1:40001".into()),
+            outdated: false,
+        };
+        assert_eq!(
+            both.miner_args(),
+            ["--midwimble-address", "mw1abc", "--midwimble-pq-address", "mwpq1def"]
+        );
+        assert_eq!(
+            both.pool_args(),
+            [
+                "--midwimble-rpc",
+                "127.0.0.1:40001",
+                "--midwimble-address",
+                "mw1abc",
+                "--midwimble-pq-address",
+                "mwpq1def",
+            ]
+        );
+        // A pool on another host still names the hasher's PQ address.
+        let remote = MdwMining { merge_rpc: None, ..both };
+        assert!(remote.pool_args().is_empty());
+        assert_eq!(remote.miner_args().len(), 4);
+    }
+
     /// A `midstate` that predates MDW mining would refuse the flags and stop
     /// mining altogether, so a run on one leaves MDW out instead.
     #[cfg(unix)]
@@ -791,14 +844,24 @@ mod tests {
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
             p
         };
-        let current = fake("current", "--pool-url --payout-address --midwimble-address --midwimble-rpc");
+        let current = fake(
+            "current",
+            "--pool-url --payout-address --midwimble-address --midwimble-rpc --midwimble-pq-address",
+        );
+        let no_pq = fake("no_pq", "--pool-url --payout-address --midwimble-address --midwimble-rpc");
         let old = fake("old", "--pool-url --payout-address --worker --threads");
         let solo = MdwMining {
             address: Some("mw1abc".into()),
+            pq_address: Some("mwpq1def".into()),
             merge_rpc: Some("127.0.0.1:40001".into()),
             ..MdwMining::default()
         };
         assert_eq!(solo.clone().supported_by(&current).await, solo);
+        // A binary one flag behind still merge-mines; only the PQ payout is lost.
+        let without_pq = solo.clone().supported_by(&no_pq).await;
+        assert_eq!(without_pq.pq_address, None);
+        assert!(!without_pq.outdated, "the merge endpoint itself still works");
+        assert_eq!(without_pq.pool_args().len(), 4, "rpc and legacy address stay");
         let left_out = solo.supported_by(&old).await;
         assert!(left_out.outdated);
         assert!(left_out.miner_args().is_empty() && left_out.pool_args().is_empty());

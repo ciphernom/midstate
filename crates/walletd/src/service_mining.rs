@@ -229,6 +229,16 @@ impl Service {
     /// ready, through an endpoint started for it.
     pub(super) async fn mdw_mining_args(&mut self, pool_url: &str) -> MdwMining {
         let address = self.mwb.keys.as_ref().map(|k| k.address().encode());
+        // From `H_PQ` a block pays a PQ coinbase, so the run names the wallet's
+        // `mwpq1…` address as well; a locked wallet has none to give and the
+        // pool then refuses those jobs rather than paying nobody.
+        let pq_address = match self.pq_address() {
+            Ok(a) => Some(a),
+            Err(e) => {
+                tracing::warn!("no PQ address for MDW payouts: {e:#}");
+                None
+            }
+        };
         let local = crate::mining::MiningSupervisor::is_local(pool_url);
         let mut merge_rpc = None;
         if local && address.is_some() {
@@ -245,7 +255,7 @@ impl Service {
                 }
             }
         }
-        MdwMining { address, merge_rpc, outdated: false }
+        MdwMining { address, pq_address, merge_rpc, outdated: false }
     }
 
     /// The MDW lines of the Mining panel.

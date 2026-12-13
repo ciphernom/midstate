@@ -23,6 +23,17 @@
 //! before it, whenever the bond's block there counts in full: one such
 //! block outweighs the whole run and replaces it (`midwimble::core::orphan`).
 //!
+//! # What a job asks the hasher for
+//!
+//! `target` is the template's `pow_target`, not `batch.target`: from
+//! `midwimble::core::bond::ESCALATE_FROM` a bond that signs faster than its
+//! interval owes proof of work, and the escalated target is what a share has to
+//! beat, while `batch.target` stays the base ASERT target the block claims.
+//! `reward` is `pq_reward.unwrap_or(subsidy) + fees`, so past `H_PQ` the pool
+//! reads what the PQ coinbase mints rather than the legacy figure. Past that
+//! height the job also carries `payout_pq`, the `mwpq1…` address the PQ
+//! coinbase pays, and the block is handed back with its payload attached.
+//!
 //! # The mining key
 //!
 //! One per wallet, derived from the recovery phrase ([`mining_secret`]), so a
@@ -57,10 +68,14 @@ use midwimble::core::bond::{
     registration_work, BondCoin, BondFile, BondRegistration, BondScript, CoBond, HeldProof,
     MinerBond,
 };
+use midwimble::core::lact::stealth::PqAddress;
+use midwimble::core::lact::tx::LactKind;
 use midwimble::core::mw::stealth::StealthAddress;
 use midwimble::core::relay::{window_left, MidstateHeaders, MAX_RELAY_HEADERS_PER_BLOCK, RELAY_WINDOW};
 use midwimble::core::state::calculate_work;
 use midwimble::core::template::BlockTemplate;
+use midwimble::core::turnstile::{Turnstile, H_PQ};
+use midwimble::core::types::LactBatch;
 use midwimble::node::NodeHandle;
 use midwimble::rpc::RpcClient;
 use serde::Deserialize;
@@ -463,6 +478,10 @@ struct JobBody {
     payouts: Vec<PayoutWeight>,
     #[serde(default)]
     extra: Option<String>,
+    /// The `mwpq1…` address the PQ coinbase pays, required at or after `H_PQ`
+    /// and ignored before it, as midwimble's own `/merge/job` takes it.
+    #[serde(default)]
+    payout_pq: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -484,6 +503,12 @@ fn hex32(s: &str) -> std::result::Result<[u8; 32], (StatusCode, Json<Value>)> {
 /// run, where the bond's block counts in full and outweighs the whole run
 /// (`midwimble::core::orphan`); otherwise on the tip. With it, how many
 /// blocks its block would replace (0 on the tip).
+///
+/// From `H_PQ` the block's whole reward is one PQ coinbase paying
+/// `body.payout_pq`, and the legacy half carries only the burns of the
+/// migrations that coinbase mints. A job without that address is refused
+/// exactly as midwimble's own `/merge/job` refuses it, rather than handed out
+/// as a block that pays nobody.
 async fn build_template(
     c: &MergeCtx,
     body: JobBody,
@@ -504,23 +529,54 @@ async fn build_template(
         Some(h) => bytes32(&Value::String(h)).map_err(bad)?,
         None => [0u8; 32],
     };
+    let payout_pq = match body.payout_pq.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => Some(PqAddress::decode(s).map_err(|e| bad(format!("payout_pq: {e}")))?),
+        None => None,
+    };
     let info = c.node.info();
     if info.syncing {
         return Err(bad("node is syncing"));
     }
     let state = info.state;
+    let exits_only = Turnstile::default().exits_only(state.height);
+    // From activation the reward is a single PQ coinbase and the legacy pool is
+    // exit-only, so the job is only buildable with the caller's `mwpq1…`
+    // address: refuse before building anything, as midwimble's node does.
+    if exits_only && payout_pq.is_none() {
+        return Err(bad(format!(
+            "block {} is at or past activation ({H_PQ}): rewards are paid by a PQ coinbase, so the \
+             job needs \"payout_pq\" (an mwpq1… address)",
+            state.height
+        )));
+    }
     // Past a run of over-cap blocks, unless this bond was already found not
-    // to count in full there: the same for every job on this tip.
+    // to count in full there: the same for every job on this tip. A template at
+    // or past activation is PQ-only, so it cannot be the pre-activation block
+    // an orphan replacement below `H_PQ` needs.
     let declined = *c.declined.lock().map_err(bad)?;
     let base = info
         .orphan_base
-        .filter(|b| b.tip == state.header_hash && declined != Some((b.tip, bond.bond_id)));
+        .filter(|b| b.tip == state.header_hash && declined != Some((b.tip, bond.bond_id)))
+        .filter(|b| !exits_only || Turnstile::default().exits_only(b.height()));
+    // The PQ coinbase and the mints of the burns this body carries, drawn in
+    // one call: a body holding a burn is only valid in a block whose payload
+    // mints it, so the two halves cannot be chosen separately.
+    let (migrations, payload) = match payout_pq.filter(|_| exits_only) {
+        Some(payout) => {
+            let (migrations, payload) = c.node.pq_payload_with_migrations(payout).await.map_err(bad)?;
+            (migrations, Some(payload))
+        }
+        None => (Vec::new(), None),
+    };
+    let drew_migrations = !migrations.is_empty();
     let timestamps = c
         .node
         .storage()
         .load_timestamps(state.height, midwimble::core::types::DIFFICULTY_LOOKBACK)
         .map_err(bad)?;
-    let pool = c.node.mempool().await.map_err(bad)?;
+    // From activation the legacy pool is exit-only and nothing is selected from
+    // it, so it is not copied out of the node at all.
+    let pool = if exits_only { Vec::new() } else { c.node.mempool().await.map_err(bad)? };
     let feed = c.node.relay_feed();
     let decline = c.declined.clone();
     let built = tokio::task::spawn_blocking(move || {
@@ -535,7 +591,9 @@ async fn build_template(
                 Some(&feed),
             );
             match orphaning {
-                Some((template, _)) => return Ok((template, base.replaces())),
+                // The orphan body is the mempool's: it holds none of the drawn
+                // migrations' burns, so the caller must not attach their mints.
+                Some((template, _)) => return Ok((template, base.replaces(), false)),
                 None => {
                     if let Ok(mut d) = decline.lock() {
                         *d = Some((base.tip, bond.bond_id));
@@ -544,7 +602,13 @@ async fn build_template(
             }
         }
         let budget = midwimble::core::template::transaction_budget(&state, payouts.len(), Some(&bond), Some(&feed));
-        let txs = midwimble::core::template::select_transactions(&pool, state.height, budget);
+        // At or past activation the body is the migrations' burns and nothing
+        // else: any other legacy transaction is invalid there.
+        let txs: Vec<midwimble::core::mw::Transaction> = if exits_only {
+            migrations.iter().map(|m| m.burn.clone()).collect()
+        } else {
+            midwimble::core::template::select_transactions(&pool, state.height, budget)
+        };
         let build = |txs: &[midwimble::core::mw::Transaction]| {
             midwimble::core::template::build_template_relayed(
                 &state,
@@ -557,29 +621,79 @@ async fn build_template(
                 Some(&feed),
             )
         };
-        build(&txs).or_else(|_| build(&[])).map(|(template, _)| (template, 0))
+        // Below activation a body that will not build falls back to an empty
+        // one, as it always has. At or past it the body is the migrations, and
+        // an empty fallback would leave the payload's mints naming burns the
+        // block does not carry, so the failure is reported instead.
+        if exits_only {
+            build(&txs).map(|(template, _)| (template, 0, drew_migrations))
+        } else {
+            build(&txs).or_else(|_| build(&[])).map(|(template, _)| (template, 0, false))
+        }
     })
     .await
     .map_err(bad)?
     .map_err(bad)?;
-    Ok(built)
+    let (template, orphans, carried_migrations) = built;
+    if let Some(payload) = payload {
+        // An orphan replacement's body holds none of the burns the draw named,
+        // so its mints are dropped: every `Mint` in a payload comes from that
+        // draw, and attaching them would name burns the block does not carry.
+        let payload = if drew_migrations && !carried_migrations {
+            payload.into_iter().filter(|tx| tx.kind != LactKind::Mint).collect()
+        } else {
+            payload
+        };
+        let template = template.with_lact(payload).map_err(bad)?;
+        return Ok((template, orphans));
+    }
+    // A legacy block may not carry a burn: the apply path refuses it, so a
+    // producer must not hand one out.
+    if let Some(burn) = midwimble::core::lact::burn::first_in_batch(&template.batch) {
+        return Err(bad(format!(
+            "a legacy template cannot carry turnstile burn {}: a burn is only valid in a \
+             block whose PQ payload mints it",
+            hex::encode(burn)
+        )));
+    }
+    Ok((template, orphans))
 }
 
-async fn merge_job(AxState(c): AxState<MergeCtx>, Json(body): Json<JobBody>) -> ApiResult {
-    let (template, orphans) = build_template(&c, body).await?;
-    let commitment = merge_commitment(&template.mining_hash);
-    let answer = json!({
+/// The `/merge/job` answer for `template`: what a share has to beat, and what
+/// the block pays.
+///
+/// `target` is [`BlockTemplate::pow_target`], never `batch.target`. From
+/// `midwimble::core::bond::ESCALATE_FROM` a bond that signs faster than its
+/// interval must beat a harder target, and a pool that ground the base one
+/// would hand back blocks the chain refuses; `batch.target` stays the base
+/// ASERT target the header claims (fork choice, `depth` and charts read it).
+/// Below the height the two are equal, so this costs nothing before the fork.
+///
+/// `reward` is `pq_reward.unwrap_or(subsidy) + fees`, the figure midwimble's
+/// own `/merge/job` reports: past `H_PQ` the schedule's reward is minted by
+/// the PQ coinbase, and `subsidy` alone no longer describes the block.
+fn job_json(template: &BlockTemplate, commitment: [u8; 32], orphans: u64) -> Value {
+    json!({
         "commitment": hex::encode(commitment),
-        "target": hex::encode(template.batch.target),
+        "target": hex::encode(template.pow_target),
         "mining_hash": hex::encode(template.mining_hash),
         "height": template.height,
         // The block it builds on, and how many over-cap blocks after that
         // one it replaces: 0 for a block on the tip.
         "prev_hash": hex::encode(template.batch.prev_header_hash),
         "orphans": orphans,
-        "reward": template.subsidy.saturating_add(template.fees),
+        "reward": template
+            .pq_reward
+            .unwrap_or(template.subsidy)
+            .saturating_add(template.fees),
         "pow": midwimble::core::types::pow_algo_at(template.height).name(),
-    });
+    })
+}
+
+async fn merge_job(AxState(c): AxState<MergeCtx>, Json(body): Json<JobBody>) -> ApiResult {
+    let (template, orphans) = build_template(&c, body).await?;
+    let commitment = merge_commitment(&template.mining_hash);
+    let answer = job_json(&template, commitment, orphans);
     if orphans > 0 {
         tracing::debug!(
             "merged-mining job builds on midwimble block {} past {orphans} over-cap block(s)",
@@ -609,7 +723,15 @@ async fn merge_found(AxState(c): AxState<MergeCtx>, Json(body): Json<FoundBody>)
     let sealed = template.seal_aux(parent.proof(body.nonce, final_hash));
     let merged = sealed.aux_pow.is_some();
     let height = template.height;
-    c.node.submit_block(sealed).await.map_err(bad)?;
+    // A job that committed to a PQ payload is only valid with it attached, so
+    // the block is submitted as the pair it was mined as (midwimble's own
+    // `/merge/found` submits the same way).
+    if template.lact_txs.is_empty() {
+        c.node.submit_block(sealed).await.map_err(bad)?;
+    } else {
+        let block = LactBatch { batch: sealed, txs: template.lact_txs.clone() };
+        c.node.submit_lact_block(block).await.map_err(bad)?;
+    }
     tracing::info!("merged-mined midwimble block {height} for this wallet's bond");
     Ok(Json(json!({ "accepted": true, "height": height, "merged_mined": merged })))
 }
@@ -673,6 +795,34 @@ mod tests {
         assert!(eligible(min, edge, now));
         assert!(!eligible(min, edge - 1, now), "a lock that ends too soon");
         assert!(!eligible(min / 2, edge, now), "a bond below the minimum");
+    }
+
+    #[test]
+    fn a_job_serves_the_escalated_target_and_the_pq_reward() {
+        let mut batch = midwimble::core::types::Batch::genesis().clone();
+        batch.target = [0x7f; 32];
+        let template = BlockTemplate {
+            batch,
+            mining_hash: [0x11; 32],
+            height: midwimble::core::bond::ESCALATE_FROM,
+            fees: 5,
+            subsidy: 100,
+            lact_txs: Vec::new(),
+            pow_target: [0x3f; 32],
+            pq_reward: Some(40),
+        };
+        let job = job_json(&template, [0x22; 32], 2);
+        assert_eq!(job["target"], hex::encode([0x3fu8; 32]), "what a share has to beat");
+        assert_ne!(job["target"], hex::encode(template.batch.target), "never the base target");
+        assert_eq!(job["reward"], 45, "pq_reward plus fees, not the legacy subsidy");
+        assert_eq!(job["commitment"], hex::encode([0x22u8; 32]));
+        assert_eq!(job["orphans"], 2);
+
+        // Before the PQ coinbase mints the reward, the legacy figure is it.
+        let legacy = BlockTemplate { pow_target: [0x7f; 32], pq_reward: None, ..template };
+        let job = job_json(&legacy, [0x22; 32], 0);
+        assert_eq!(job["reward"], 105, "subsidy plus fees");
+        assert_eq!(job["target"], hex::encode([0x7fu8; 32]), "the base target below the fork");
     }
 
     #[test]
