@@ -190,6 +190,13 @@ pub fn check_terms(mds_amount: u64, mdw_amount: u64) -> Result<()> {
 /// height-gated opcode.
 pub const SELL_MDS_FROM: u64 = midstate::core::types::V6_ACTIVATION_HEIGHT;
 
+/// Midwimble's `H_PQ`: from this block the legacy pool is exit-only, so a legacy
+/// swap can neither be claimed nor refunded (midwimble `core/turnstile.rs`,
+/// `Turnstile::exits_only`). Re-exported from [`midstate::pool`], where the
+/// merge-mining job's PQ cutover reads it, so one constant names the height for
+/// the node, the wallet's guard and the desktop's banner alike.
+pub use midstate::pool::MW_PQ_FROM;
+
 /// Checks that a swap on `side` may start at midstate height `mds_tip`, for
 /// the maker placing or answering and the taker taking alike.
 pub fn check_side_open(side: Side, mds_tip: u64) -> Result<()> {
@@ -197,6 +204,57 @@ pub fn check_side_open(side: Side, mds_tip: u64) -> Result<()> {
         side != Side::SellMds || mds_tip >= SELL_MDS_FROM,
         "selling MDS opens at midstate block {SELL_MDS_FROM}, where its lock becomes spendable (the tip is {mds_tip})"
     );
+    Ok(())
+}
+
+/// Whether legacy MDS/MDW swaps are closed at midwimble height `mwb_tip`.
+///
+/// From midwimble's `H_PQ` ([`midstate::pool::MW_PQ_FROM`], 87,000) the legacy
+/// pool is exit-only: a block may carry no legacy output that is not a
+/// turnstile burn and no legacy fee, so a swap's claim (which pays the taker)
+/// and its refund (which pays the funder) are both refused — the only legacy
+/// spend left is a whole-UTXO burn into the PQ set, and a locked swap output's
+/// owner key is the swap secret, which nobody holds until a claim, which cannot
+/// happen. A swap started after the cutover therefore strands the MDW it locks,
+/// so none may start. Swaps already running stay visible and keep being
+/// watched: this gates starting one, never reading one.
+pub fn swap_paused(mwb_tip: u64) -> bool {
+    mwb_tip >= midstate::pool::MW_PQ_FROM
+}
+
+/// Checks that a legacy swap may start at midwimble height `mwb_tip`.
+///
+/// # Postconditions
+/// - `Ok(())` below [`midstate::pool::MW_PQ_FROM`], for either side.
+/// - `Err` at or above it, naming the height and why the lock cannot settle.
+pub fn check_swap_open(mwb_tip: u64) -> Result<()> {
+    ensure!(
+        !swap_paused(mwb_tip),
+        "Paused pending PQ-MDW swap upgrade: the midwimble node is at block {mwb_tip}, and from \
+         {} the legacy pool is exit-only — a swap's claim and refund are both refused, so one \
+         started now would strand the MDW it locks",
+        midstate::pool::MW_PQ_FROM
+    );
+    Ok(())
+}
+
+/// The sentence shown and returned once legacy MDW transfers close.
+pub const LEGACY_SEND_CLOSED: &str =
+    "Legacy MDW transfers closed at block 87,000 — migrate to PQ MDW or use PQ Send.";
+
+/// Whether legacy MDW transfers are closed at midwimble height `mwb_tip`.
+///
+/// From `H_PQ` ([`midstate::pool::MW_PQ_FROM`]) the legacy pool is exit-only:
+/// the only legal legacy spend is a whole-UTXO turnstile burn paired with a PQ
+/// mint, so an ordinary legacy payment is refused by every node. PQ migration
+/// is the way out and is not gated here.
+pub fn legacy_send_paused(mwb_tip: u64) -> bool {
+    mwb_tip >= midstate::pool::MW_PQ_FROM
+}
+
+/// Checks that a legacy MDW transfer may be sent at midwimble height `mwb_tip`.
+pub fn check_legacy_send_open(mwb_tip: u64) -> Result<()> {
+    ensure!(!legacy_send_paused(mwb_tip), "{}", LEGACY_SEND_CLOSED);
     Ok(())
 }
 
@@ -1132,5 +1190,23 @@ mod tests {
         assert!(check_terms(MIN_MDS_AMOUNT - 1, MIN_MDW_AMOUNT).is_err());
         assert!(check_terms(MIN_MDS_AMOUNT, MIN_MDW_AMOUNT - 1).is_err());
         assert!(check_terms((1 << 20) - 1, MIN_MDW_AMOUNT).is_err(), "twenty coins");
+    }
+
+    /// From midwimble's `H_PQ` the legacy pool is exit-only, so a swap that
+    /// starts there can neither be claimed nor refunded. The gate is the height
+    /// itself: the block before is open, the block itself is not, and it does
+    /// not depend on which side of the swap this wallet is on.
+    #[test]
+    fn legacy_swaps_stop_at_the_pq_cutover() {
+        let cut = midstate::pool::MW_PQ_FROM;
+        assert_eq!(cut, 87_000, "midwimble's `H_PQ`");
+        assert!(!swap_paused(cut - 1) && swap_paused(cut) && swap_paused(cut + 43_200));
+        assert!(check_swap_open(cut - 1).is_ok(), "the last block before the fork");
+        for tip in [cut, cut + 1, cut + 43_200] {
+            let e = check_swap_open(tip).unwrap_err().to_string();
+            assert!(e.contains("Paused pending PQ-MDW swap upgrade"), "{e}");
+            assert!(e.contains(&cut.to_string()), "{e} does not name the height");
+            assert!(e.contains("claim and refund"), "{e} does not say what is refused");
+        }
     }
 }

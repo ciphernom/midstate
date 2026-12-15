@@ -258,6 +258,7 @@ fn yours(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
                         name.clone(),
                         NameEdit {
                             mdw: n.mdw,
+                            mdw_pq: n.mdw_pq,
                             identity: n.identity,
                             evm: n.evm,
                             text: n.text.clone(),
@@ -387,7 +388,13 @@ fn edit_box(app: &mut App, ui: &mut Ui, ctx: &egui::Context, name: &str) {
             }
         }
     }
-    ui.checkbox(&mut e.mdw, "Take MDW (this wallet's midwimble address)");
+    ui.checkbox(&mut e.mdw, "Take MDW (this wallet's legacy midwimble address, mw1…)");
+    ui.checkbox(&mut e.mdw_pq, "Take PQ MDW (this wallet's mwpq1… address, published as a commitment)")
+        .on_hover_text(
+            "The address is 6,287 characters and a name record holds at most 255 bytes, so the \
+             record commits to it: a payer checks the address its holder gave it against this \
+             name. This is the address that still takes MDW after midwimble block 87,000.",
+        );
     ui.checkbox(&mut e.identity, "Identity key (payers ask it for a fresh address each time; invoices; channels)");
     ui.checkbox(&mut e.sealed, "Take sealed messages (publishes this wallet's ML-KEM key hash)");
     ui.checkbox(&mut e.evm, "Base account (this wallet's)");

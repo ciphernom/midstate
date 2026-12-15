@@ -12,7 +12,7 @@ use crate::swap::{self, Rail, Side};
 use crate::swapbook::{Phase, Swap, SwapBook};
 use crate::sendplan::{self, SendPlan};
 use midstate::core::channel as qb;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use midstate::core::encode_address_with_checksum;
 use midstate::node::NodeHandle;
 use midstate::wallet::Wallet;
@@ -113,6 +113,13 @@ enum Cmd {
         resp: oneshot::Sender<Result<[u8; 32]>>,
     },
     PqMigrate(oneshot::Sender<Result<MigrationReport>>),
+    /// Resolve a PQ destination: an `mwpq1…` address, or a `.mds` name checked
+    /// against the address text a payer was handed.
+    PqResolve {
+        to: String,
+        address: String,
+        resp: oneshot::Sender<Result<crate::api::PqTarget>>,
+    },
     Coins(oneshot::Sender<Result<Vec<CoinView>>>),
     History(oneshot::Sender<Result<Vec<HistoryView>>>),
     Sends(oneshot::Sender<Vec<SendProgress>>),
@@ -389,6 +396,13 @@ impl WalletdHandle {
     /// coins and hands it to the node.
     pub async fn pq_send(&self, to: String, amount: u64, fee: u64) -> Result<[u8; 32]> {
         ask!(self, PqSend { to: to, amount: amount, fee: fee })
+    }
+    /// Resolves a PQ destination without sending: an `mwpq1…` address typed as
+    /// it is, or a `.mds` name, whose records carry a commitment to its PQ
+    /// address rather than the address itself. `address` is the text the payer
+    /// has from the holder; it must hash to the name's commitment.
+    pub async fn pq_resolve(&self, to: String, address: String) -> Result<crate::api::PqTarget> {
+        ask!(self, PqResolve { to: to, address: address })
     }
     /// Migrates this wallet's spendable legacy coins into its own PQ address.
     ///
@@ -1214,6 +1228,9 @@ impl Service {
             }
             Cmd::PqMigrate(resp) => {
                 let _ = resp.send(self.pq_migrate().await);
+            }
+            Cmd::PqResolve { to, address, resp } => {
+                let _ = resp.send(self.pq_resolve(&to, &address));
             }
             Cmd::Coins(resp) => {
                 let _ = resp.send(self.coins().await);
@@ -2109,7 +2126,7 @@ impl Service {
         crate::pq::PqIdentity::from_master_seed(w.data.master_seed)
     }
 
-    fn pq_address(&self) -> Result<String> {
+    pub(super) fn pq_address(&self) -> Result<String> {
         Ok(self.pq_identity()?.address_text())
     }
 
@@ -2151,6 +2168,15 @@ impl Service {
     /// so a payment that is not the whole balance needs its change back in a
     /// second transaction, and pretending otherwise would silently lose it.
     async fn pq_send(&mut self, to: &str, amount: u64, fee: u64) -> Result<[u8; 32]> {
+        // A name is not an address: its records commit to one, they do not carry
+        // it. The UI resolves and checks the text first (`pq_resolve`), and this
+        // refuses a name so nothing is ever signed for an unverified address.
+        ensure!(
+            !midstate::core::names::is_name(to),
+            "{} is a name, not an address: check it first so its PQ address is verified against \
+             the name before anything is signed",
+            to.trim()
+        );
         let identity = self.pq_identity()?;
         let w = self.wallet.as_ref().ok_or_else(|| anyhow!("wallet is locked"))?;
         let state = crate::pq::PqState::load(&w.data)?;

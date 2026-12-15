@@ -168,6 +168,8 @@ mod tests {
             sealed: false,
             backing: None,
             mdw: false,
+            mdw_pq: false,
+            mdw_pq_commitment: String::new(),
             identity: false,
             evm: false,
             text: String::new(),

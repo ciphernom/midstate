@@ -12,9 +12,9 @@ use crate::mwb::min_fee;
 use crate::mwb_account::{BlockView, MwbAccount, SwapOutputs, LOCK_LABEL, REORG};
 use crate::mwb_negotiate::{abort_messages, Ctx, Linger, Negotiation, Step, MAX_RESENDS, NEGOTIATION_SECS, RESEND_SECS};
 use crate::mwb_trade::{
-    build_mds_spend, check_side_open, check_terms, decide, observe, sign_mds_spend, Act, BookEntry, Chains, Leg,
-    MdsSpendKind, MwbOrder, MwbStore, MwbSwap, OrderStatus, Phase, Role, ADVERT_EVERY, ADVERT_STALE, MAX_ORDER_LIFE,
-    MIN_ORDER_LIFE, REBROADCAST_BLOCKS,
+    build_mds_spend, check_side_open, check_swap_open, check_terms, decide, observe, sign_mds_spend, Act, BookEntry,
+    Chains, Leg, MdsSpendKind, MwbOrder, MwbStore, MwbSwap, OrderStatus, Phase, Role, ADVERT_EVERY, ADVERT_STALE,
+    MAX_ORDER_LIFE, MIN_ORDER_LIFE, REBROADCAST_BLOCKS,
 };
 use crate::mwb_wire::{
     maker_session, parse, session_messages, Frame, KeyPair, Msg, NameClaim, Outgoing, Route, Side, To,
@@ -516,6 +516,7 @@ impl Service {
         let to = StealthAddress::decode(&to).context("not a midwimble address")?;
         let h = self.mwb_node.clone().unwrap();
         let tip = h.state().height;
+        crate::mwb_trade::check_legacy_send_open(tip)?;
         let tx = self.mwb.store.account.build_send(&keys, &to, amount, tip)?;
         let kernel = tx.body.kernels[0].id();
         // Recorded (its coins reserved) before it leaves.
@@ -616,6 +617,9 @@ impl Service {
         let tip = self.node.get_state().await.height;
         check_side_open(side, tip)?;
         let mwb_tip = self.mwb_tip().unwrap_or(0);
+        // From midwimble's `H_PQ` a legacy swap's claim and refund are both
+        // refused, so an order published now could only strand the MDW it locks.
+        check_swap_open(mwb_tip)?;
         match side {
             Side::SellMds => {
                 let bal = self.balance().await?;
@@ -710,6 +714,9 @@ impl Service {
         }
         let key = KeyPair::random();
         let mwb_tip = self.mwb_tip().unwrap_or(0);
+        // Taking an order locks this wallet's side of a legacy swap, which cannot
+        // settle past the cutover any more than placing one can.
+        check_swap_open(mwb_tip)?;
         let mut ctx = Ctx { mds_tip, mwb_tip, keys: &keys, account: &mut self.mwb.store.account, now: now_secs() };
         let (neg, out) = Negotiation::take(&entry.advert, &key, &mut ctx)?;
         let id = hex::encode(neg.swap.id);

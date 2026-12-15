@@ -387,7 +387,7 @@ const MW_SHARES_TABLE: TableDefinition<&str, u64> = TableDefinition::new("midwim
 /// reward is a single PQ coinbase paying one address, so `/merge/job` takes
 /// one `payout_pq` instead of a `payouts` list (midwimble
 /// `core/turnstile.rs`, `Turnstile::exits_only`).
-const MW_PQ_FROM: u64 = 87_000;
+pub const MW_PQ_FROM: u64 = 87_000;
 
 /// The `mwpq1…` address each score key wants midwimble paid to from
 /// [`MW_PQ_FROM`] on, canonical. A miner who gave only a PQ address is keyed

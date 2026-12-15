@@ -17,6 +17,9 @@ pub enum Action {
     LoadPqAddress,
     LoadPqBalance,
     PqSend { to: String, amount: u64, fee: u64 },
+    /// Resolve a PQ destination: an `mwpq1…` address, or a `.mds` name whose
+    /// records commit to one (checked against the address text a payer has).
+    PqResolve { to: String, address: String },
     PqMigrate,
     LoadCoins,
     LoadAddresses,
@@ -182,6 +185,8 @@ pub enum Msg {
     PqBalance(midstate_walletd::api::PqBalance),
     /// A PQ send was accepted: the mint id, or the transaction id.
     PqSent,
+    /// What a PQ destination resolved to, checked against a name's commitment.
+    PqTarget(midstate_walletd::api::PqTarget),
     /// The legacy sweep was accepted.
     /// A migration went out, in as many bundles as a block's burn cap needed.
     PqMigrated(midstate_walletd::MigrationReport),
@@ -468,6 +473,7 @@ fn perform(
             Action::PqSend { to, amount, fee } => {
                 run!("pq send", h.pq_send(to, amount, fee), |_| Msg::PqSent)
             }
+            Action::PqResolve { to, address } => run!("pq resolve", h.pq_resolve(to, address), Msg::PqTarget),
             Action::PqMigrate => run!("migrate to PQ", h.pq_migrate(), Msg::PqMigrated),
             Action::LoadCoins => run!("coins", h.coins(), Msg::Coins),
             Action::LoadAddresses => run!("addresses", h.addresses(), Msg::Addresses),
@@ -857,6 +863,10 @@ mod tests {
         }
         .read_copy()
         .is_none());
+        assert!(
+            Action::PqResolve { to: "nick.mds".into(), address: String::new() }.read_copy().is_none(),
+            "two names checked in a row must not collapse into one answer"
+        );
     }
 }
 

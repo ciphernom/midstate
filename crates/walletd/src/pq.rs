@@ -731,6 +731,29 @@ mod tests {
         assert!(err.contains("87000"), "it names the deadline: {err}");
     }
 
+    /// The legacy send closes at H_PQ, but the turnstile migration (the one
+    /// legal exit from the legacy pool) is not gated by that rule.
+    #[test]
+    fn legacy_send_closes_at_h_pq_while_pq_migration_stays_open() {
+        use crate::mwb_trade::{
+            check_legacy_send_open, legacy_send_paused, LEGACY_SEND_CLOSED, MW_PQ_FROM,
+        };
+        assert_eq!(MW_PQ_FROM, 87_000, "midwimble's H_PQ");
+        assert!(!legacy_send_paused(MW_PQ_FROM - 1));
+        assert!(check_legacy_send_open(MW_PQ_FROM - 1).is_ok());
+        let e = check_legacy_send_open(MW_PQ_FROM).unwrap_err().to_string();
+        assert_eq!(e, LEGACY_SEND_CLOSED);
+        assert_eq!(
+            e,
+            "Legacy MDW transfers closed at block 87,000 — migrate to PQ MDW or use PQ Send."
+        );
+        // Migration bundles still build at the cutover: pq_migrate never
+        // consults the legacy-send gate.
+        let cap = midwimble::core::turnstile::MAX_TURNSTILE_BURN_PER_BLOCK;
+        let bundles = migration_bundles(&[spendable(cap / 2)]).expect("migration still builds at H_PQ");
+        assert_eq!(bundles.len(), 1);
+    }
+
     /// The identity is a function of the wallet seed, and says so in its address.
     #[test]
     fn the_pq_identity_is_deterministic_and_textual() {

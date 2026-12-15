@@ -17,13 +17,14 @@
 //! A child of `service`, sharing the actor's state, as `service_rental` is.
 
 use super::{now_secs, Internal, SendMeta, Service, DEFAULT_MSS_HEIGHT};
-use crate::api::{MarketView, NameAction, NameCard, NameEdit, NameRecordView, NameView, SendStage, SoldView, WalletEvent};
+use crate::api::{MarketView, NameAction, NameCard, NameEdit, NameRecordView, NameView, PqTarget, SendStage, SoldView, WalletEvent};
 use crate::{rental, sendplan};
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use midstate::core::names::{self, Deal, Rec};
 use midstate::core::plans::InheritancePlan;
 use midstate::core::{compute_address, compute_commitment, decompose_value, wots, OutputData, Transaction};
 use midstate::storage::name_index::{self, How, Record};
+use midwimble::core::lact::stealth::PqAddress;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -251,6 +252,41 @@ fn reached(r: &Record, want: &Want) -> bool {
         && names::encode(&r.records).ok().as_ref() == Some(&want.records)
 }
 
+/// What a name's records offer a PQ payer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PqOffer {
+    /// A `mdw-pq` commitment: an `mwpq1…` address's text hashes to this.
+    Committed([u8; 32]),
+    /// Only the legacy `mw1…` MDW address: not payable on the PQ ledger.
+    LegacyOnly,
+    /// Neither: the name takes no MDW.
+    None,
+}
+
+/// What a PQ send says about a name that only ever pointed at legacy MDW.
+///
+/// The wording is pinned by a test because it is the whole of what a payer can
+/// see: the name is not payable on the PQ ledger and no amount of retrying will
+/// change that until its holder updates it.
+pub const PQ_LEGACY_ONLY: &str = "This .mds name still points to a legacy MDW address — ask the \
+     recipient to update their name to a PQ mwpq1... address";
+
+/// What `recs` offer a PQ payer, from the records alone (no chain, no node), so
+/// the rule a payer applies is the one a test can state.
+///
+/// # Postconditions
+/// - [`PqOffer::Committed`] for a name with a `mdw-pq` record, even when it also
+///   carries the legacy `mdw` one: the PQ address is the one that is still
+///   spendable after midwimble block 87,000.
+/// - [`PqOffer::LegacyOnly`] for a name whose only MDW record is legacy.
+pub fn pq_offer(recs: &[Rec]) -> PqOffer {
+    match names::mdw_pq(recs) {
+        Some(c) => PqOffer::Committed(c),
+        None if recs.iter().any(|r| matches!(r, Rec::Mdw(_))) => PqOffer::LegacyOnly,
+        None => PqOffer::None,
+    }
+}
+
 impl Service {
     pub(super) fn names_load(&mut self) {
         self.names = NameBook::load(&self.wallet_path);
@@ -335,6 +371,43 @@ impl Service {
             .ok_or_else(|| anyhow!("{} takes no MDW", to.trim()))
     }
 
+    /// A PQ destination: an `mwpq1…` address typed as it is, or the one a
+    /// `.mds` name commits to.
+    ///
+    /// A name cannot carry the address itself — 6,287 bytes of text against a
+    /// 255-byte record value, and 1,536 for the whole record blob — so its
+    /// records publish a [`Rec::MdwPq`] commitment and `address` is the text the
+    /// payer has from the holder. It is refused unless it hashes to the name's
+    /// commitment, so a channel or a person that substitutes an address is
+    /// caught here, and a name that only ever pointed at legacy MDW is refused
+    /// with a message that says what to ask for.
+    pub(super) fn pq_resolve(&self, to: &str, address: &str) -> Result<PqTarget> {
+        let (to, address) = (to.trim(), address.trim());
+        if !names::is_name(to) {
+            let a = PqAddress::decode(to).map_err(|e| anyhow!("not a PQ address: {e}"))?;
+            return Ok(PqTarget { address: a.encode(), ..PqTarget::default() });
+        }
+        let shown = to.to_ascii_lowercase();
+        let r = self.live_record(to)?;
+        match pq_offer(&r.records) {
+            PqOffer::Committed(c) => {
+                ensure!(
+                    !address.is_empty(),
+                    "{shown} publishes a PQ address commitment, not the address itself: paste the \
+                     mwpq1… address its holder gave you and it is checked against the name"
+                );
+                let a = PqAddress::decode(address).map_err(|e| anyhow!("not a PQ address: {e}"))?;
+                ensure!(
+                    names::mdw_pq_commitment(&a.encode()) == c,
+                    "that address is not the one {shown} commits to: ask its holder for theirs"
+                );
+                Ok(PqTarget { address: a.encode(), name: shown, commitment: hex::encode(c) })
+            }
+            PqOffer::LegacyOnly => bail!("{PQ_LEGACY_ONLY}"),
+            PqOffer::None => bail!("{shown} takes no PQ MDW: its records carry no mdw-pq address"),
+        }
+    }
+
     pub(super) fn name_views(&mut self) -> Vec<NameView> {
         let db = self.node.storage.db().clone();
         let jobs = self.names.jobs.clone();
@@ -361,6 +434,8 @@ impl Service {
                 auto_renew: j.auto_renew,
                 records: records.iter().map(|x| x.describe()).map(|(k, v)| NameRecordView { kind: k.into(), value: v }).collect(),
                 mdw: has(|x| matches!(x, Rec::Mdw(_))),
+                mdw_pq: has(|x| matches!(x, Rec::MdwPq(_))),
+                mdw_pq_commitment: names::mdw_pq(&records).map(hex::encode).unwrap_or_default(),
                 identity: has(|x| matches!(x, Rec::Identity(_))),
                 evm: has(|x| matches!(x, Rec::Evm(_))),
                 text: records.iter().find_map(|x| if let Rec::Text(t) = x { Some(t.clone()) } else { None }).unwrap_or_default(),
@@ -613,6 +688,9 @@ impl Service {
             let a = self.mwb.keys.as_ref().map(|k| k.address().encode()).ok_or_else(|| anyhow!("this wallet has no MDW account yet"))?;
             recs.push(Rec::Mdw(a));
         }
+        if e.mdw_pq {
+            recs.push(Rec::MdwPq(names::mdw_pq_commitment(&self.pq_address()?)));
+        }
         if e.identity {
             recs.push(Rec::Identity(self.ensure_identity()?));
         }
@@ -627,9 +705,11 @@ impl Service {
     }
 
     /// Records for a name this wallet takes: a payment key of its own, this
-    /// wallet's MDW address if it has one, its identity (so payers can ask it
-    /// for a fresh address) and its KEM key's hash (so anyone can send it a
-    /// sealed message). Edit records takes any of them off.
+    /// wallet's MDW addresses — the legacy one, which a pre-fork wallet reads,
+    /// and the PQ one as a `mdw-pq` commitment, which a PQ payer checks — its
+    /// identity (so payers can ask it for a fresh address) and its KEM key's
+    /// hash (so anyone can send it a sealed message). Edit records takes any of
+    /// them off.
     fn fresh_records(&mut self, shown: &str) -> Result<Vec<u8>> {
         // The identity first: in a wallet with no MSS key yet it gets one of
         // its own, rather than becoming this name's payment key.
@@ -638,6 +718,9 @@ impl Service {
         let mut recs = vec![Rec::MdsKey { key: pay, height: DEFAULT_MSS_HEIGHT as u8 }];
         if let Some(a) = self.mwb.keys.as_ref().map(|k| k.address().encode()) {
             recs.push(Rec::Mdw(a));
+        }
+        if let Ok(pq) = self.pq_address() {
+            recs.push(Rec::MdwPq(names::mdw_pq_commitment(&pq)));
         }
         if let Some(id) = identity {
             recs.push(Rec::Identity(id));
@@ -1456,5 +1539,35 @@ mod tests {
         assert_eq!(follow_plans(&recs, &[plan(8)], &[plan(7)], p.deadline(k), no_key).unwrap(), None);
         let plain = vec![Rec::MdsKey { key: [3; 32], height: 10 }, Rec::Text("x".into())];
         assert_eq!(follow_plans(&plain, &[p.clone()], &[p], 500_000, no_key).unwrap(), None);
+    }
+
+    /// A `mwpq1…` address cannot be a record: its text is longer than a record
+    /// value and than the whole record blob. So the record is a commitment to
+    /// the text and the payer checks what it was given against it — which is
+    /// also what makes a legacy-only name a refusal rather than a fallback.
+    #[test]
+    fn a_pq_mdw_record_commits_to_an_address_it_cannot_hold() {
+        use midwimble::core::lact::stealth::PQ_ADDRESS_TEXT_LEN;
+        let address = format!("mwpq1{}", "ab".repeat(3_141));
+        assert_eq!(address.len(), PQ_ADDRESS_TEXT_LEN);
+        assert_eq!(PQ_ADDRESS_TEXT_LEN, 6_287, "the text the record cannot carry");
+        // The address itself: too long for a record, and for the blob.
+        let err = names::encode(&[Rec::Mdw(address.clone())]).unwrap_err().to_string();
+        assert!(err.contains("255"), "{err}");
+        // The commitment: 34 bytes of record, which every client can carry.
+        let c = names::mdw_pq_commitment(&address);
+        let blob = names::encode(&[Rec::MdwPq(c)]).unwrap();
+        assert_eq!((blob[0], blob[1], blob.len()), (names::tag::MDW_PQ, 32, 34));
+        assert_eq!(names::parse(&blob).unwrap(), vec![Rec::MdwPq(c)]);
+        assert!(names::mdw_pq_matches(&[Rec::MdwPq(c)], &address));
+        assert!(!names::mdw_pq_matches(&[Rec::MdwPq(c)], &format!("mwpq1{}", "ac".repeat(3_141))));
+        // A name may publish both, and the PQ one is what a PQ payer reads.
+        let both = vec![Rec::Mdw("mw1qlegacy".into()), Rec::MdwPq(c)];
+        assert_eq!(pq_offer(&both), PqOffer::Committed(c));
+        assert_eq!(pq_offer(&[Rec::Mdw("mw1qlegacy".into())]), PqOffer::LegacyOnly);
+        assert_eq!(pq_offer(&[Rec::Text("hi".into())]), PqOffer::None);
+        // The refusal a legacy-only name gets, in the words the payer sees.
+        assert!(PQ_LEGACY_ONLY.contains("legacy MDW address"));
+        assert!(PQ_LEGACY_ONLY.contains("update their name to a PQ mwpq1"));
     }
 }

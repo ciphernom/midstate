@@ -22,15 +22,51 @@ use crate::app::App;
 use crate::bridge::Action;
 use crate::theme;
 use crate::views::mdw;
+use midstate_walletd::api::PqTarget;
+use midstate_walletd::names::is_name;
 
 /// The form's state lives with the view: it is scratch, not wallet state, and
 /// nothing about it survives a restart.
 #[derive(Default)]
 struct Form {
     to: String,
+    /// The `mwpq1…` text a `.mds` name's holder gave us, checked against the
+    /// name's commitment. A literal address is its own text, so this stays
+    /// empty for one.
+    address: String,
     amount: String,
     fee: String,
     confirm: bool,
+}
+
+/// The target the form may send to: the checked one, while it is still the
+/// destination typed.
+///
+/// A `.mds` name commits to a PQ address rather than carrying it (the text is
+/// 6,287 characters; a record holds 255 bytes), so what is verified is the
+/// address text, and the name it was verified *for* is part of that: a check
+/// left over from another name can never be sent.
+fn checked(form: &Form, target: Option<&PqTarget>) -> Option<PqTarget> {
+    let t = target?;
+    let typed = form.to.trim();
+    if typed.is_empty() || t.address.is_empty() {
+        return None;
+    }
+    let mine = if is_name(typed) {
+        t.name == typed.to_ascii_lowercase()
+    } else {
+        t.name.is_empty() && t.address == typed
+    };
+    mine.then(|| t.clone())
+}
+
+/// Whether Send may run: an amount, and a destination that is either an
+/// `mwpq1…` address typed as it is or a name checked against its commitment.
+fn send_ready(form: &Form, target: Option<&PqTarget>) -> bool {
+    let typed = form.to.trim();
+    let amount = form.amount.trim().parse::<u64>().unwrap_or(0);
+    let dest = if is_name(typed) { checked(form, target).is_some() } else { typed.starts_with("mwpq1") };
+    amount > 0 && dest
 }
 
 thread_local! {
@@ -104,10 +140,51 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
     // ── Send ────────────────────────────────────────────────────────────
     theme::heading(ui, "Send PQ");
     let mut form = FORM.with(|f| std::mem::take(&mut *f.borrow_mut()));
+    let named = is_name(form.to.trim());
     ui.horizontal(|ui| {
         ui.label("To");
-        ui.add(TextEdit::singleline(&mut form.to).hint_text("mwpq1…").desired_width(560.0));
+        ui.add(
+            TextEdit::singleline(&mut form.to)
+                .hint_text("mwpq1… or a name.mds")
+                .desired_width(460.0),
+        );
+        if named {
+            if ui
+                .add_enabled(!app.busy, egui::Button::new("Check"))
+                .on_hover_text("Resolve the name and check the address below against it")
+                .clicked()
+            {
+                app.busy = true;
+                app.error.clear();
+                app.pq_target = None;
+                app.go(
+                    &ctx,
+                    Action::PqResolve {
+                        to: form.to.trim().to_string(),
+                        address: form.address.trim().to_string(),
+                    },
+                );
+            }
+        }
     });
+    if named {
+        // A name carries a commitment, not the address: the text is 6,287
+        // characters and a record holds 255 bytes. So the payer pastes what its
+        // holder gave it, and the name is what makes the address trustworthy.
+        ui.horizontal(|ui| {
+            ui.label("Its address");
+            ui.add(
+                TextEdit::singleline(&mut form.address)
+                    .hint_text("the mwpq1… address its holder gave you")
+                    .desired_width(460.0),
+            );
+        });
+        theme::hint(
+            ui,
+            "A .mds name publishes a commitment to its PQ address, not the address itself: what \
+             you paste here is checked against the name before anything is signed.",
+        );
+    }
     ui.horizontal(|ui| {
         ui.label("Amount");
         ui.add(TextEdit::singleline(&mut form.amount).desired_width(160.0));
@@ -115,7 +192,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
         ui.add(TextEdit::singleline(&mut form.fee).desired_width(100.0));
         let amount = form.amount.trim().parse::<u64>().unwrap_or(0);
         let fee = form.fee.trim().parse::<u64>().unwrap_or(0);
-        let ready = form.to.starts_with("mwpq1") && amount > 0;
+        let ready = send_ready(&form, app.pq_target.as_ref());
         if ui
             .add_enabled(ready, egui::Button::new("Send"))
             .on_hover_text(
@@ -123,18 +200,46 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
             )
             .clicked()
         {
-            app.go(
-                &ctx,
-                Action::PqSend {
-                    to: form.to.trim().to_string(),
-                    amount,
-                    fee,
-                },
-            );
+            // A name sends to the address that was checked against it, never to
+            // the text in the box; a literal address is sent as typed.
+            let to = match checked(&form, app.pq_target.as_ref()) {
+                Some(t) => t.address,
+                None => form.to.trim().to_string(),
+            };
+            app.go(&ctx, Action::PqSend { to, amount, fee });
         }
     });
+    if named {
+        match checked(&form, app.pq_target.as_ref()) {
+            Some(t) => {
+                ui.label(
+                    RichText::new(format!("Verified against {}: paying", t.name))
+                        .size(12.0)
+                        .color(egui::Color32::from_rgb(0x5C, 0xC9, 0x8A)),
+                );
+                let mut shown = t.address.clone();
+                ui.add(
+                    TextEdit::singleline(&mut shown)
+                        .desired_width(f32::INFINITY)
+                        .font(egui::TextStyle::Monospace),
+                );
+                ui.label(
+                    RichText::new(format!("mdw-pq commitment {}", theme::short_hex(&t.commitment, 16)))
+                        .monospace()
+                        .size(10.5)
+                        .color(ui.visuals().weak_text_color()),
+                );
+            }
+            None => {
+                theme::hint(ui, "Not checked yet: paste its PQ address and press Check.");
+            }
+        }
+    }
     if !form.amount.trim().is_empty() && form.amount.trim().parse::<u64>().is_err() {
         ui.label(RichText::new("Amount is not a number.").color(egui::Color32::from_rgb(0xE0, 0x6C, 0x6C)));
+    }
+    if !app.error.is_empty() {
+        ui.label(RichText::new(app.error.clone()).color(egui::Color32::from_rgb(0xE0, 0x6C, 0x6C)).size(12.0));
     }
 
     ui.add_space(12.0);
@@ -220,4 +325,50 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
     }
 
     FORM.with(|f| *f.borrow_mut() = form);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn form(to: &str, amount: &str) -> Form {
+        Form { to: to.into(), amount: amount.into(), ..Form::default() }
+    }
+
+    fn checked_target(address: &str, name: &str) -> PqTarget {
+        PqTarget { address: address.into(), name: name.into(), commitment: "ab".repeat(32) }
+    }
+
+    /// An address typed as it is needs no check: there is nothing to check it
+    /// against. Anything that is not an `mwpq1…` address is not a PQ payment.
+    #[test]
+    fn a_literal_pq_address_sends_as_typed() {
+        assert!(send_ready(&form("mwpq1abc", "5"), None));
+        assert!(!send_ready(&form("mwpq1abc", "0"), None), "no amount");
+        assert!(!send_ready(&form("mw1qlegacy", "5"), None), "a legacy MDW address");
+        assert!(!send_ready(&form("nick.mds", "5"), None), "a name is never sent unchecked");
+    }
+
+    /// A name sends the address that was checked against it — and only while
+    /// the box still names that name, so a check cannot carry over to another
+    /// recipient.
+    #[test]
+    fn a_name_sends_the_address_checked_against_it() {
+        let t = checked_target("mwpq1deadbeef", "nick.mds");
+        let f = form("nick.mds", "5");
+        assert!(send_ready(&f, Some(&t)));
+        assert_eq!(checked(&f, Some(&t)).unwrap().address, "mwpq1deadbeef");
+        // Case and padding do not make it a different name.
+        assert!(send_ready(&form("  Nick.MDS ", "5"), Some(&t)));
+        // Another name's check, or an address typed with a check left over.
+        let stale = checked_target("mwpq1deadbeef", "someone-else.mds");
+        assert!(!send_ready(&f, Some(&stale)));
+        assert!(checked(&f, Some(&stale)).is_none());
+        // A literal address is ready on its own; a check left over from a name
+        // does not get in its way.
+        assert!(send_ready(&form("mwpq1deadbeef", "5"), Some(&t)));
+        // A name with no address yet (the check did not run) is not sendable.
+        let empty = checked_target("", "nick.mds");
+        assert!(!send_ready(&f, Some(&empty)));
+    }
 }

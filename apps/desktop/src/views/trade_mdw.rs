@@ -14,7 +14,7 @@ use crate::theme::{self, compact_units, short_hex};
 use crate::views::mdw::{self as m, mdw, parse_mdw, COIN};
 use eframe::egui::{self, FontId, RichText, TextEdit, Ui};
 use midstate_walletd::api::{MwbBookEntryView, MwbSwapView};
-use midstate_walletd::mwb_trade::SELL_MDS_FROM;
+use midstate_walletd::mwb_trade::{swap_paused, SELL_MDS_FROM};
 
 const TABS: [&str; 3] = ["Order book", "My orders", "Swaps"];
 
@@ -41,6 +41,19 @@ pub fn show(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
     ui.add_space(8.0);
     if !enabled {
         return;
+    }
+
+    let mwb = mwb_tip(app);
+    let paused = swap_paused(mwb);
+    if paused {
+        theme::panel_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                theme::badge(ui, "paused", theme::amber());
+                ui.label(RichText::new(paused_line(mwb)).size(12.0));
+            });
+        });
+        ui.add_space(6.0);
     }
 
     let live = app.mwb_swaps.iter().filter(|s| !s.settled).count();
@@ -75,6 +88,16 @@ pub fn show(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
             ui.label(RichText::new(&app.mwb_notice).size(12.0).color(theme::bright()));
         });
         ui.add_space(6.0);
+    }
+    if paused && app.mwb_tab != 2 {
+        theme::panel_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            theme::hint(ui, "Legacy orders cannot be placed or taken now. Swaps you already have stay readable, with their deadlines.");
+            if ui.button("View swaps").clicked() {
+                app.mwb_tab = 2;
+            }
+        });
+        return;
     }
     match app.mwb_tab {
         0 => {
@@ -124,12 +147,29 @@ fn side_open(side: &str, tip: u64) -> bool {
     side != "sell_mds" || tip >= SELL_MDS_FROM
 }
 
-fn takeable(e: &MwbBookEntryView, tip: u64) -> bool {
-    !e.mine && e.expires > tip && side_open(&e.side, tip)
+/// The midwimble height this wallet's node reports, or 0 when it has no node.
+fn mwb_tip(app: &App) -> u64 {
+    app.mwb_node.as_ref().map_or(0, |n| n.height)
+}
+
+fn takeable(e: &MwbBookEntryView, tip: u64, mwb: u64) -> bool {
+    !e.mine && e.expires > tip && side_open(&e.side, tip) && !swap_paused(mwb)
+}
+
+/// The sentence the whole screen shows once legacy swaps cannot settle.
+fn paused_line(mwb: u64) -> String {
+    format!(
+        "Paused pending PQ-MDW swap upgrade: midwimble is at block {mwb}, and from {} legacy MDW \
+         can only be burned into the PQ set. A swap's claim and refund are both refused there, so \
+         starting one would strand the MDW it locks. Swaps already running stay below, with their \
+         deadlines.",
+        midstate_walletd::mwb_trade::MW_PQ_FROM
+    )
 }
 
 fn book(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
     let tip = app.sync.as_ref().map_or(0, |s| s.height);
+    let mwb = mwb_tip(app);
     for (side, title, blurb) in [
         ("sell_mds", "Selling MDS", "Pay MDW, receive MDS. The seller locks first; your MDW moves only once their MDS is locked on chain."),
         ("sell_mdw", "Selling MDW", "Pay MDS, receive MDW. The seller locks first; your MDS moves only once their MDW is locked on chain."),
@@ -173,7 +213,7 @@ fn book(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
                     ui.label(theme::mono(format!("{} blocks", e.expires.saturating_sub(tip))).size(11.0).color(theme::muted()));
                     if e.mine {
                         theme::badge(ui, "yours", theme::ink());
-                    } else if takeable(e, tip) {
+                    } else if takeable(e, tip, mwb) {
                         let armed = app.mwb_take_armed.as_deref() == Some(e.order_id.as_str());
                         let label = if armed { "Confirm" } else { "Take" };
                         if ui.add_enabled(!app.busy, egui::Button::new(label)).clicked() {
@@ -186,6 +226,8 @@ fn book(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
                                 app.mwb_take_armed = Some(e.order_id.clone());
                             }
                         }
+                    } else if swap_paused(mwb) {
+                        ui.label(theme::mono("paused").size(11.0).color(theme::muted()));
                     } else if !side_open(&e.side, tip) {
                         ui.label(theme::mono(format!("from {SELL_MDS_FROM}")).size(11.0).color(theme::muted()));
                     } else {
@@ -255,8 +297,11 @@ fn place_panel(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
                     }
                     _ => {}
                 }
-                let open = side_open(if app.mwb_side == 0 { "sell_mds" } else { "sell_mdw" }, tip);
-                if !open {
+                let open = side_open(if app.mwb_side == 0 { "sell_mds" } else { "sell_mdw" }, tip)
+                    && !swap_paused(mwb_tip(app));
+                if swap_paused(mwb_tip(app)) {
+                    ui.label(RichText::new(paused_line(mwb_tip(app))).size(12.0).color(theme::amber()));
+                } else if !open {
                     ui.label(
                         RichText::new(format!(
                             "Selling MDS opens at midstate block {SELL_MDS_FROM}, {} blocks from now. \

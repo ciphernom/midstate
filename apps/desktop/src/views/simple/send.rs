@@ -141,6 +141,11 @@ fn form(app: &mut App, ui: &mut Ui) {
 
 fn form_mdw(app: &mut App, ui: &mut Ui) {
     let width = ui.available_width().min(560.0);
+    let mwb_tip = app.mwb_node.as_ref().map_or(0, |n| n.height);
+    if midstate_walletd::mwb_trade::legacy_send_paused(mwb_tip) {
+        quiet(ui, midstate_walletd::mwb_trade::LEGACY_SEND_CLOSED);
+        return;
+    }
     let a = app.mwb_account.clone().unwrap_or_default();
     let values = a.spendable_coins.clone();
     let most = max_send(&values);
@@ -190,6 +195,8 @@ fn form_mdw(app: &mut App, ui: &mut Ui) {
 
 fn review(app: &mut App, ui: &mut Ui, to: &str, amount: u64, mdw: bool) {
     let ctx = ui.ctx().clone();
+    let blocked =
+        mdw && midstate_walletd::mwb_trade::legacy_send_paused(app.mwb_node.as_ref().map_or(0, |n| n.height));
     let what = if mdw { m::mdw(amount) } else { gmds(amount) };
     card(ui, |ui| {
         ui.add_space(4.0);
@@ -205,11 +212,14 @@ fn review(app: &mut App, ui: &mut Ui, to: &str, amount: u64, mdw: bool) {
             ui.label(RichText::new("to").size(16.0).color(theme::ink()));
             ui.add(egui::Label::new(RichText::new(theme::grouped_hash(to, 24)).monospace().size(13.0).color(theme::ink())).wrap());
         }
+        if blocked {
+            quiet(ui, midstate_walletd::mwb_trade::LEGACY_SEND_CLOSED);
+        }
         ui.add_space(14.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
             let label = if app.busy { "Sending…" } else { "Send now" };
-            if big_button(ui, label, true, !app.busy).clicked() {
+            if big_button(ui, label, true, !app.busy && !blocked).clicked() {
                 app.busy = true;
                 app.error.clear();
                 app.mwb_notice.clear();

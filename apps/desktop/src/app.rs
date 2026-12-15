@@ -117,6 +117,10 @@ pub struct App {
     pub pq_balance: Option<midstate_walletd::api::PqBalance>,
     /// A one-line answer to the last PQ action (sent, migrated, or why not).
     pub pq_notice: String,
+    /// What the PQ send panel's destination last resolved to, checked against a
+    /// `.mds` name's commitment. The view only sends from a target that still
+    /// matches what is typed.
+    pub pq_target: Option<midstate_walletd::api::PqTarget>,
     pub addresses: Vec<AddressInfo>,
     /// Names this wallet registered (MSN-1), and the one being typed.
     pub names: Vec<NameView>,
@@ -514,6 +518,7 @@ impl App {
             pq_address: None,
             pq_balance: None,
             pq_notice: String::new(),
+            pq_target: None,
             addresses: Vec::new(),
             history: Vec::new(),
             sends: Vec::new(),
@@ -885,6 +890,10 @@ impl App {
             }
             Msg::Balance(b) => self.balance = Some(b),
             Msg::PqAddress(a) => self.pq_address = Some(a),
+            Msg::PqTarget(t) => {
+                self.busy = false;
+                self.pq_target = Some(t);
+            }
             Msg::PqBalance(b) => self.pq_balance = Some(b),
             Msg::PqSent => {
                 self.pq_notice = "PQ transfer accepted.".into();

@@ -365,7 +365,24 @@ pub mod tag {
     /// leading zero bits (one byte, [`super::POSTAGE_BITS`]): what the
     /// holder charges to be written to. No record: `sealed::STAMP_BITS`.
     pub const POSTAGE: u8 = 10;
+    /// A PQ midwimble address (`mwpq1…`), as a 32-byte commitment:
+    /// `H("midstate.mds.mdw-pq.v1" ‖ text)`, see [`super::mdw_pq_commitment`].
+    ///
+    /// The address itself cannot be a record value. A `mwpq1…` text is 6,287
+    /// bytes — a 1,184-byte ML-KEM-768 key and a 1,952-byte ML-DSA-65 key in
+    /// hex, plus a version byte and a 4-byte checksum — and a record value is
+    /// at most 255 bytes with the whole blob at most
+    /// [`super::super::script::MAX_ITEM_SIZE`]. Every witness item over that
+    /// size is refused by the VM (`ItemTooLarge`), so raising it would be a
+    /// midstate consensus change; the commitment is not. A payer fetches the
+    /// text from the name's holder and checks it against this record, exactly
+    /// as a `kem` record's hash checks a key handed over off chain.
+    pub const MDW_PQ: u8 = 11;
 }
+
+/// Domain separation for a `mdw-pq` record's commitment, so its 32 bytes can
+/// never be read as a hash of anything else this chain commits to.
+pub const MDW_PQ_DOMAIN: &[u8] = b"midstate.mds.mdw-pq.v1";
 
 /// The stamps a `postage` record may ask: from about a twentieth of a second
 /// of one core (16 bits) to about a day (40 bits).
@@ -384,6 +401,8 @@ pub enum Rec {
     Script(Vec<u8>),
     /// Stamp bits a stranger's sealed message must carry.
     Postage(u8),
+    /// The commitment a PQ MDW address's text hashes to (tag [`tag::MDW_PQ`]).
+    MdwPq([u8; 32]),
     Other { tag: u8, value: Vec<u8> },
 }
 
@@ -403,6 +422,7 @@ impl Rec {
             Rec::Kem(h) => (tag::KEM, h.to_vec()),
             Rec::Script(b) => (tag::SCRIPT, b.clone()),
             Rec::Postage(bits) => (tag::POSTAGE, vec![*bits]),
+            Rec::MdwPq(c) => (tag::MDW_PQ, c.to_vec()),
             Rec::Other { tag, value } => (*tag, value.clone()),
         }
     }
@@ -421,6 +441,7 @@ impl Rec {
             tag::KEM => v.try_into().ok().map(Rec::Kem),
             tag::SCRIPT if !v.is_empty() => Some(Rec::Script(v.to_vec())),
             tag::POSTAGE if v.len() == 1 && POSTAGE_BITS.contains(&v[0]) => Some(Rec::Postage(v[0])),
+            tag::MDW_PQ => v.try_into().ok().map(Rec::MdwPq),
             _ => None,
         };
         known.unwrap_or(Rec::Other { tag, value: v.to_vec() })
@@ -438,6 +459,7 @@ impl Rec {
             Rec::Kem(h) => ("kem", hex::encode(h)),
             Rec::Script(b) => ("script", hex::encode(b)),
             Rec::Postage(bits) => ("postage", format!("{bits} bits")),
+            Rec::MdwPq(c) => ("mdw-pq", format!("mwpq1… (commits to {})", hex::encode(c))),
             Rec::Other { tag, value } => ("other", format!("{tag}:{}", hex::encode(value))),
         }
     }
@@ -486,6 +508,36 @@ pub fn parse(blob: &[u8]) -> Option<Vec<Rec>> {
         i += 2 + len;
     }
     Some(out)
+}
+
+// ── PQ MDW addresses ────────────────────────────────────────────────────────
+
+/// The commitment a `mdw-pq` record carries for `address`: the address text's
+/// BLAKE3 hash under [`MDW_PQ_DOMAIN`].
+///
+/// # Postconditions
+/// - The same text always commits to the same 32 bytes, and the commitment
+///   says nothing about the address (it is a 6,287-byte public key blob).
+/// - Surrounding whitespace is ignored, because a payer pastes the text a
+///   wallet gave it; case is not, because a `mwpq1…` body is hex and its
+///   checksum covers it.
+pub fn mdw_pq_commitment(address: &str) -> [u8; 32] {
+    hash(&[MDW_PQ_DOMAIN, address.trim().as_bytes()].concat())
+}
+
+/// The PQ address commitment a name's records carry, if they carry one.
+pub fn mdw_pq(recs: &[Rec]) -> Option<[u8; 32]> {
+    recs.iter().find_map(|r| if let Rec::MdwPq(c) = r { Some(*c) } else { None })
+}
+
+/// Whether `address` is the PQ address `recs` commit to.
+///
+/// # Postconditions
+/// - `true` only for a name that publishes a `mdw-pq` record *and* whose
+///   commitment that text hashes to; a name with no PQ record never matches,
+///   so a legacy-only name cannot be paid on the PQ ledger by this route.
+pub fn mdw_pq_matches(recs: &[Rec], address: &str) -> bool {
+    mdw_pq(recs) == Some(mdw_pq_commitment(address))
 }
 
 /// Where an MDS payment to a name goes: its first record that takes one.
@@ -1458,6 +1510,7 @@ mod tests {
             Rec::Kem([8; 32]),
             Rec::Script(vec![1, 2, 3]),
             Rec::Postage(28),
+            Rec::MdwPq([9; 32]),
             Rec::Other { tag: 99, value: vec![7, 7] },
         ];
         assert_eq!(parse(&encode(&all).unwrap()).unwrap(), all);
@@ -1487,6 +1540,40 @@ mod tests {
             assert_eq!(Deal::parse(&d.terms()), d);
         }
         assert_eq!(Deal::parse(&[]), Deal::None);
+    }
+
+    /// A `mwpq1…` address is 6,287 bytes of text and a record value is 255, so
+    /// the record carries a commitment to the text instead. What has to hold:
+    /// the record survives a round trip, it is not a payment address, a name
+    /// with no such record never matches, and the text itself cannot be
+    /// encoded at all — the reason the record is shaped this way.
+    #[test]
+    fn pq_mdw_records_carry_a_commitment_not_the_address() {
+        let address = format!("mwpq1{}", "ab".repeat(3_141));
+        assert_eq!(address.len(), 6_287);
+        let c = mdw_pq_commitment(&address);
+        assert_eq!(c, mdw_pq_commitment(&format!("  {address}\n")), "whitespace is ignored");
+        assert_ne!(c, mdw_pq_commitment(&"mwpq1ac"));
+        assert_ne!(c, hash(address.as_bytes()), "domain separated");
+
+        let recs = vec![Rec::MdsKey { key: [1; 32], height: 10 }, Rec::MdwPq(c)];
+        let blob = encode(&recs).unwrap();
+        assert_eq!(blob, [&[tag::MDS_KEY, 33][..], &[1; 32], &[10], &[tag::MDW_PQ, 32], &c].concat());
+        assert_eq!(parse(&blob).unwrap(), recs);
+        assert_eq!(mdw_pq(&recs), Some(c));
+        assert!(mdw_pq_matches(&recs, &address));
+        assert!(!mdw_pq_matches(&recs, &format!("mwpq1{}", "ac".repeat(3_141))));
+        // A name that only takes legacy MDW is not a PQ destination.
+        let legacy = vec![Rec::Mdw("mw1qexample".into())];
+        assert_eq!(mdw_pq(&legacy), None);
+        assert!(!mdw_pq_matches(&legacy, &address));
+        // The address text itself does not fit: the value cap, then the blob's.
+        assert!(encode(&[Rec::Text(address.clone())]).unwrap_err().to_string().contains("255"));
+        let chunks: Vec<Rec> = (0..7).map(|i| Rec::Text(address[i * 900..(i * 900 + 900).min(address.len())].to_string())).collect();
+        assert!(encode(&chunks).unwrap_err().to_string().contains("at most"));
+        // An older client keeps the tag, and re-encodes it unchanged.
+        assert_eq!(parse(&[tag::MDW_PQ, 2, 1, 2]).unwrap(), vec![Rec::Other { tag: tag::MDW_PQ, value: vec![1, 2] }]);
+        assert_eq!(parse(&[tag::MDW_PQ, 32][..2]), None, "a value cut short is not a record run");
     }
 
     #[test]

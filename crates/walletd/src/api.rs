@@ -169,6 +169,15 @@ pub struct NameView {
     pub backing: Option<BackingView>,
     /// What the records editor starts from.
     pub mdw: bool,
+    /// The PQ (`mwpq1…`) MDW address record: a `mdw-pq` commitment. A name may
+    /// carry both, so a pre-fork wallet still finds the legacy address and a PQ
+    /// wallet finds the committed one.
+    #[serde(default)]
+    pub mdw_pq: bool,
+    /// That commitment, hex, when the name publishes one: an `mwpq1…`
+    /// address's text hashes to it.
+    #[serde(default)]
+    pub mdw_pq_commitment: String,
     pub identity: bool,
     pub evm: bool,
     pub text: String,
@@ -177,9 +186,28 @@ pub struct NameView {
     pub pay_to: String,
 }
 
+/// What a PQ send's destination resolved to.
+///
+/// A `.mds` name cannot carry an `mwpq1…` address (6,287 bytes of text against
+/// a 255-byte record value), so it publishes a 32-byte commitment and the payer
+/// checks what it was given against that. `commitment` is empty for an address
+/// typed directly.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PqTarget {
+    /// The `mwpq1…` address to pay.
+    pub address: String,
+    /// The `.mds` name it came from, if any.
+    #[serde(default)]
+    pub name: String,
+    /// The name's `mdw-pq` commitment, hex: `address` hashes to it.
+    #[serde(default)]
+    pub commitment: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NameRecordView {
-    /// mds-key, mds-address, mdw, evm, identity, text, kem, script or other.
+    /// mds-key, mds-address, mdw, mdw-pq, evm, identity, text, kem, script or
+    /// other.
     pub kind: String,
     pub value: String,
 }
@@ -353,6 +381,9 @@ pub enum NameAction {
 pub struct NameEdit {
     /// This wallet's MDW address.
     pub mdw: bool,
+    /// This wallet's PQ MDW address, published as a commitment to its text.
+    #[serde(default)]
+    pub mdw_pq: bool,
     /// Its identity key: people can ask it for a fresh address, an invoice, a channel.
     pub identity: bool,
     /// Its Base account.
