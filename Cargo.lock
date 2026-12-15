@@ -4128,7 +4128,7 @@ dependencies = [
 
 [[package]]
 name = "midstate"
-version = "7.1.4"
+version = "7.1.5"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4182,7 +4182,7 @@ dependencies = [
 
 [[package]]
 name = "midstate-desktop"
-version = "7.1.4"
+version = "7.1.5"
 dependencies = [
  "anyhow",
  "dirs",
@@ -4208,7 +4208,7 @@ dependencies = [
 
 [[package]]
 name = "midstate-walletd"
-version = "7.1.4"
+version = "7.1.5"
 dependencies = [
  "anyhow",
  "axum 0.8.9",
@@ -4239,8 +4239,8 @@ dependencies = [
 
 [[package]]
 name = "midwimble"
-version = "2.1.1"
-source = "git+https://github.com/MidstateLabs/midwimble?tag=v2.1.1#bca3ea69c8b6996dd0ff69664154c6d6c9d0f9ea"
+version = "2.1.2"
+source = "git+https://github.com/MidstateLabs/midwimble?tag=v2.1.2#b94f72d73d9f276e1c09444c82e9da1c7b13ab81"
 dependencies = [
  "anyhow",
  "argon2",

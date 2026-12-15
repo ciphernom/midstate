@@ -2242,13 +2242,32 @@ impl Service {
             bail!("no spendable legacy coins to migrate");
         }
         let _ = w;
-        // A block burns at most `MIGRATION_CAP`, and a burn keeps no change, so
-        // a coin over it cannot be split by migrating: refuse it up front, with
-        // the fix (a legacy send-to-self before activation), rather than submit
-        // bundles the node would bounce one at a time.
-        let bundles = crate::pq::migration_bundles(&coins)?;
+        // A block burns at most `MIGRATION_CAP` and a burn keeps no change, so a
+        // coin over it can never be migrated — and past `H_PQ` it cannot be split
+        // either, because every legacy output must be a burn. Such coins are left
+        // behind rather than blocking the sweep: `migration_bundles` refuses the
+        // whole set for one of them, which would strand every coin that could
+        // have moved.
+        let part = crate::pq::split_migration(coins);
+        let skipped_total: u64 = part.skipped.iter().map(|c| c.value).sum();
+        if part.eligible.is_empty() {
+            bail!(
+                "every spendable legacy coin is over one block's burn cap of {}: {} coin(s), {} in \
+                 all. A legacy output is burned whole and keeps no change, so none of them can be \
+                 migrated",
+                midwimble::core::types::format_amount(crate::MIGRATION_CAP),
+                part.skipped.len(),
+                midwimble::core::types::format_amount(skipped_total)
+            );
+        }
+        let bundles = crate::pq::migration_bundles(&part.eligible)?;
         let mut rng = crate::pq::os_rng();
-        let mut report = MigrationReport { mints: Vec::with_capacity(bundles.len()), total: 0 };
+        let mut report = MigrationReport {
+            mints: Vec::with_capacity(bundles.len()),
+            total: 0,
+            skipped_coins: part.skipped.len(),
+            skipped: skipped_total,
+        };
         for bundle in &bundles {
             let migration = crate::pq::migrate(&identity, bundle, &mut rng)?;
             let mint_id = migration

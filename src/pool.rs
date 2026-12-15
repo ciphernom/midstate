@@ -902,6 +902,15 @@ fn pq_draw(
         if fee > 0 {
             owners.push((None, address.to_string(), fee));
         }
+        // A pool that keeps no fee still needs a payee. At `--midwimble-fee 0`
+        // its weight was zero, the entry was dropped, and with no miner holding
+        // a PQ address the draw came out empty: the pool then refused the job it
+        // was configured to serve and mined midstate alone. Weight 1 makes it
+        // eligible only when nobody else is (any miner's score dwarfs it), so
+        // the fee stays truly 0% once miners supply PQ addresses.
+        if owners.is_empty() {
+            owners.push((None, address.to_string(), 1));
+        }
     }
     if owners.is_empty() {
         return None;
@@ -5201,6 +5210,51 @@ mod tests {
         assert!(parse_midwimble_pq_address("mwpq1ab").unwrap_err().contains("characters"));
         assert!(parse_midwimble_pq_address(ALICE).unwrap_err().contains("starts with mwpq1"));
         assert!(parse_midwimble_pq_address(&good.to_uppercase()).is_err());
+    }
+
+    /// `--midwimble-fee 0` must still build a PQ block when no miner has a PQ
+    /// address, and must still pay the miner 100% when one does.
+    ///
+    /// The pool's own entry was pushed only when its fee weight was above zero,
+    /// so a zero-fee pool was invisible to the draw: with no miner holding an
+    /// `mwpq1…` address `owners` was empty, `pq_draw` returned `None`, and the
+    /// pool mined midstate alone although `--midwimble-pq-address` was set.
+    #[test]
+    fn a_zero_fee_pool_is_eligible_only_when_no_miner_is() {
+        let pool = pq_address(3);
+        let alice = ALICE.to_string();
+        let alice_pq = pq_address(1);
+        let scores = vec![(alice.clone(), 3u64)];
+        let pq = vec![(alice.clone(), alice_pq.clone())];
+        let seed = [7u8; 32];
+
+        // Fee 0, no miner with a PQ address: the pool is the whole draw, at
+        // weight 1, and the block is buildable.
+        let solo = pq_draw(0.0, Some(&pool), &scores, &[], &seed).expect("a payee exists");
+        assert_eq!(solo.address, pool);
+        assert_eq!(solo.key, None);
+        assert_eq!((solo.weight, solo.eligible), (1, 1));
+
+        // Fee 0, a miner with one: the miner takes every draw and the pool's
+        // entry is not in it, so the fee really is 0%.
+        for i in 0..50u32 {
+            let mut s = [0u8; 32];
+            s[12..16].copy_from_slice(&i.to_be_bytes());
+            let d = pq_draw(0.0, Some(&pool), &scores, &pq, &s).expect("a draw");
+            assert_eq!(d.address, alice_pq, "seed {i}");
+            assert_eq!(d.key.as_deref(), Some(alice.as_str()));
+            assert_eq!(d.eligible, 1, "the pool is not in the draw");
+        }
+
+        // A fee above zero keeps the old shape: the pool joins the draw with
+        // its fee weight.
+        let paid = pq_draw(5.0, Some(&pool), &scores, &[], &seed).expect("a draw");
+        assert_eq!(paid.address, pool);
+        assert_eq!(paid.weight, (MW_PAYOUT_SCALE * 50_000 / 1_000_000) as u64);
+        assert_eq!(paid.eligible, 1);
+
+        // No pool address and no miner: still nothing to pay.
+        assert_eq!(pq_draw(0.0, None, &scores, &[], &seed), None);
     }
 
     #[test]

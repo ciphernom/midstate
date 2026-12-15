@@ -106,6 +106,15 @@ pub struct MigrationReport {
     pub mints: Vec<[u8; 32]>,
     /// What the bundles move in all.
     pub total: u64,
+    /// Coins left behind because one block cannot burn them. Non-zero only for a
+    /// legacy output over [`crate::MIGRATION_CAP`], which no block can burn — and
+    /// past `H_PQ` cannot be split either, since every legacy output must be a
+    /// burn.
+    #[serde(default)]
+    pub skipped_coins: usize,
+    /// What those coins hold, in all.
+    #[serde(default)]
+    pub skipped: u64,
 }
 
 impl MigrationReport {

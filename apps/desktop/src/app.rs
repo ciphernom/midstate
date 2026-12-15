@@ -916,6 +916,16 @@ impl App {
                         )
                     }
                 };
+                // A coin over one block's burn cap stays behind: say what, how
+                // much, and that it is not coming with the rest.
+                if r.skipped_coins > 0 {
+                    self.pq_notice.push_str(&format!(
+                        " {} coin(s) holding {} were left behind: a block burns at most 100 MDW, \
+                         and a legacy output is burned whole.",
+                        r.skipped_coins,
+                        crate::views::mdw::mdw(r.skipped)
+                    ));
+                }
                 self.go(ctx, Action::LoadPqBalance);
                 self.go(ctx, Action::LoadMwbAccount);
             }

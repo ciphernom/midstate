@@ -409,6 +409,39 @@ pub fn migration_bundles(spend: &[Spendable]) -> Result<Vec<Vec<Spendable>>> {
     )
 }
 
+/// A spendable set split for one migration: what a block can burn, and what none
+/// can.
+///
+/// Named fields rather than a tuple on purpose. `Iterator::partition` returns
+/// `(matching, non-matching)`, and destructuring that positionally is how the
+/// first cut of this shipped with the halves swapped: it skipped every coin that
+/// could move and tried to move only the ones that cannot. A caller cannot now
+/// pick the wrong field by position.
+pub struct MigrationPartition {
+    /// Coins a block may burn: at most [`crate::MIGRATION_CAP`] each, so
+    /// [`migration_bundles`] accepts them.
+    pub eligible: Vec<Spendable>,
+    /// Coins no block can burn: over the cap. A legacy output is spent whole and
+    /// keeps no change, so these are unmigratable by construction — and after
+    /// `H_PQ` unsplittable, since every legacy output must be a burn.
+    pub skipped: Vec<Spendable>,
+}
+
+/// Splits a spendable set into what one migration can move and what no block can
+/// burn, so a single oversized coin cannot strand the rest.
+///
+/// # Postconditions
+/// - Every coin in [`MigrationPartition::eligible`] is `<= MIGRATION_CAP`, so
+///   [`migration_bundles`] accepts it; every coin in
+///   [`MigrationPartition::skipped`] is over it.
+/// - Both halves keep the order they came in.
+pub fn split_migration(spend: Vec<Spendable>) -> MigrationPartition {
+    let (eligible, skipped) = spend
+        .into_iter()
+        .partition(|c| c.value <= crate::MIGRATION_CAP);
+    MigrationPartition { eligible, skipped }
+}
+
 /// A mask for a burn, from the wallet's generator.
 ///
 /// Drawn rather than derived: a burn's mask is public, and two burns of the same
@@ -1128,3 +1161,61 @@ mod tests {
     }
 }
 
+
+
+#[cfg(test)]
+mod split_migration_tests {
+    use super::*;
+    use curve25519_dalek::scalar::Scalar;
+
+    fn coin(value: u64) -> Spendable {
+        Spendable {
+            commitment: [7; 32],
+            value,
+            blinding: Scalar::from(11u64),
+            owner_secret: Scalar::from(13u64),
+        }
+    }
+
+    fn values(coins: &[Spendable]) -> Vec<u64> {
+        coins.iter().map(|c| c.value).collect()
+    }
+
+    /// The halves must land in the fields their names promise. `partition`
+    /// returns `(matching, non-matching)`, and a positional destructuring of it
+    /// is exactly how the reversed version shipped.
+    #[test]
+    fn one_coin_over_the_cap_is_skipped_and_the_rest_stays_eligible() {
+        let cap = crate::MIGRATION_CAP;
+        let part = split_migration(vec![coin(5), coin(cap), coin(cap + 1)]);
+        assert_eq!(values(&part.eligible), vec![5, cap], "at the cap, a coin still moves");
+        assert_eq!(values(&part.skipped), vec![cap + 1]);
+        // What the service hands on is what a migration accepts.
+        let bundles = migration_bundles(&part.eligible).expect("the eligible half migrates");
+        assert_eq!(bundles.iter().flatten().count(), 2);
+        assert!(bundles.iter().all(|b| b.iter().map(|c| c.value).sum::<u64>() <= cap));
+    }
+
+    /// A wallet with nothing oversized: everything is eligible and nothing is
+    /// skipped, which is the ordinary case and must not be inverted either.
+    #[test]
+    fn an_all_eligible_wallet_skips_nothing() {
+        let cap = crate::MIGRATION_CAP;
+        let part = split_migration(vec![coin(1), coin(cap / 2), coin(cap)]);
+        assert_eq!(values(&part.eligible), vec![1, cap / 2, cap]);
+        assert!(part.skipped.is_empty());
+        assert!(!part.eligible.is_empty());
+        assert!(migration_bundles(&part.eligible).is_ok());
+    }
+
+    /// With every coin over the cap there is nothing to move: the service's
+    /// error path, and the half it would have passed on is empty.
+    #[test]
+    fn every_coin_over_the_cap_leaves_nothing_eligible() {
+        let cap = crate::MIGRATION_CAP;
+        let part = split_migration(vec![coin(cap + 1), coin(cap + 99)]);
+        assert!(part.eligible.is_empty());
+        assert_eq!(values(&part.skipped), vec![cap + 1, cap + 99]);
+        assert_eq!(part.skipped.iter().map(|c| c.value).sum::<u64>(), 2 * cap + 100);
+    }
+}
