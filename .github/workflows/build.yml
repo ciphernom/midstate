@@ -65,7 +65,7 @@ jobs:
             rustflags: "-C target-feature=+crt-static"
 
           # macOS (Intel) — node + desktop GUI shipped as a .app bundle
-          - os: macos-latest
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             pkg_name: midstate-macos-amd64
             desktop: true
