@@ -305,16 +305,16 @@ fn send_mdw(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
     if !m::account_gate(app, ui, ctx) {
         return;
     }
-    let mwb_tip = app.mwb_node.as_ref().map_or(0, |n| n.height);
+    let mwb_tip = app
+        .mwb_account
+        .as_ref()
+        .and_then(|a| a.node.as_ref())
+        .map_or(0, |n| n.height);
     if midstate_walletd::mwb_trade::legacy_send_paused(mwb_tip) {
-        theme::panel_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new(midstate_walletd::mwb_trade::LEGACY_SEND_CLOSED)
-                    .size(12.5)
-                    .color(theme::amber()),
-            );
-        });
+        // From H_PQ a legacy MDW payment is refused by consensus, so this tab
+        // is the PQ send screen rather than a notice about a button that cannot
+        // work. The legacy pool is exit-only; the migration lives on Coins.
+        crate::views::pq::send_panel(app, ui);
         return;
     }
     let a = app.mwb_account.clone().unwrap_or_default();

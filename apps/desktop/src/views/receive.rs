@@ -245,7 +245,45 @@ fn receive_mdw(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
     }
     let Some(a) = app.mwb_account.clone() else { return };
     let Some(addr) = a.address.clone() else { return };
+    let tip = a.node.as_ref().map_or(0, |n| n.height);
+    let pq_era = midstate_walletd::mwb_trade::legacy_send_paused(tip);
 
+    if pq_era {
+        // From the fork the `mwpq1…` address is the one MDW is received and
+        // spent at; the legacy address still receives, but what lands there can
+        // only be migrated. So PQ goes first and legacy sits collapsed below a
+        // deprecation notice.
+        pq_card(app, ui);
+        ui.add_space(6.0);
+        legacy_deprecated(app, ui, ctx, &addr, &a);
+    } else {
+        legacy_card(app, ui, ctx, &addr, &a);
+        ui.add_space(6.0);
+        pq_card(app, ui);
+    }
+
+    received_list(app, ui);
+}
+
+fn balance_chips(ui: &mut Ui, a: &midstate_walletd::api::MwbAccountView) {
+    ui.horizontal(|ui| {
+        ui.label(theme::mono(mdw(a.spendable)).size(13.0).color(theme::ink()));
+        if a.reserved > 0 {
+            ui.label(theme::mono(format!("+ {} set aside", mdw(a.reserved))).size(11.0).color(theme::muted()));
+        }
+        if a.immature > 0 {
+            ui.label(theme::mono(format!("+ {} maturing", mdw(a.immature))).size(11.0).color(theme::muted()));
+        }
+    });
+}
+
+fn legacy_card(
+    app: &mut App,
+    ui: &mut Ui,
+    ctx: &egui::Context,
+    addr: &str,
+    a: &midstate_walletd::api::MwbAccountView,
+) {
     ui.columns(2, |cols| {
         theme::panel_frame().show(&mut cols[0], |ui| {
             ui.set_width(ui.available_width());
@@ -264,15 +302,7 @@ fn receive_mdw(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
                  coins sent there show up here, and the other way round.",
             );
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.label(theme::mono(mdw(a.spendable)).size(13.0).color(theme::ink()));
-                if a.reserved > 0 {
-                    ui.label(theme::mono(format!("+ {} set aside", mdw(a.reserved))).size(11.0).color(theme::muted()));
-                }
-                if a.immature > 0 {
-                    ui.label(theme::mono(format!("+ {} maturing", mdw(a.immature))).size(11.0).color(theme::muted()));
-                }
-            });
+            balance_chips(ui, a);
             ui.add_space(4.0);
             m::node_line(app, ui);
             theme::hint(ui, "Payments show here once a block takes them, about a minute after they are sent.");
@@ -280,62 +310,149 @@ fn receive_mdw(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
 
         theme::panel_frame().show(&mut cols[1], |ui| {
             ui.set_width(ui.available_width());
-            ensure_qr(app, ctx, &addr);
+            ensure_qr(app, ctx, addr);
             ui.vertical_centered(|ui| {
                 if let Some((_, tex)) = &app.qr {
                     ui.image(egui::load::SizedTexture::new(tex.id(), egui::vec2(168.0, 168.0)));
                 }
                 ui.add_space(6.0);
-                ui.add(egui::Label::new(RichText::new(&addr).monospace().size(10.5)).wrap());
+                ui.add(egui::Label::new(RichText::new(addr).monospace().size(10.5)).wrap());
                 ui.add_space(4.0);
                 let now = ui.input(|i| i.time);
                 let copied = app.copied_at.map(|t| now - t < 1.5).unwrap_or(false);
                 if ui.button(if copied { "Copied" } else { "Copy address" }).clicked() {
-                    ui.ctx().copy_text(addr.clone());
+                    ui.ctx().copy_text(addr.to_string());
                     app.copied_at = Some(now);
                 }
             });
         });
     });
+}
 
-    // The post-quantum half of the same account. This address is far longer than
-    // an `mw…` one, so it is shown in full, wrapped, with a copy button — and
-    // deliberately not as a QR code: a code that dense does not scan, and a
-    // shortened one would misrepresent what the address is.
+/// The legacy address after `H_PQ`: still a receive address, no longer a
+/// spendable one. Collapsed by default so the PQ address is what the tab leads
+/// with.
+fn legacy_deprecated(
+    app: &mut App,
+    ui: &mut Ui,
+    ctx: &egui::Context,
+    addr: &str,
+    a: &midstate_walletd::api::MwbAccountView,
+) {
     theme::panel_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(
-            RichText::new("Your post-quantum MDW address")
-                .font(theme::font_medium(14.0))
+            RichText::new("Legacy stealth address \u{2014} deprecated after block 87,000")
+                .font(theme::font_medium(13.0))
+                .color(theme::amber()),
+        );
+        theme::hint(
+            ui,
+            "It still receives, and what lands there still shows in this wallet. But from the fork \
+             the legacy pool is exit-only: legacy MDW cannot be paid out, only migrated into the PQ \
+             set. Share the PQ address above.",
+        );
+        balance_chips(ui, a);
+        egui::CollapsingHeader::new("Show the legacy address")
+            .id_salt("legacy_mdw_address")
+            .default_open(false)
+            .show(ui, |ui| {
+                ensure_qr(app, ctx, addr);
+                ui.horizontal(|ui| {
+                    if let Some((_, tex)) = &app.qr {
+                        ui.image(egui::load::SizedTexture::new(tex.id(), egui::vec2(120.0, 120.0)));
+                    }
+                    ui.vertical(|ui| {
+                        ui.add(egui::Label::new(RichText::new(addr).monospace().size(10.0)).wrap());
+                        let now = ui.input(|i| i.time);
+                        let copied = app.copied_at.map(|t| now - t < 1.5).unwrap_or(false);
+                        if ui.button(if copied { "Copied" } else { "Copy legacy address" }).clicked() {
+                            ui.ctx().copy_text(addr.to_string());
+                            app.copied_at = Some(now);
+                        }
+                    });
+                });
+            });
+    });
+}
+
+/// The `mwpq1…` address, compact by default.
+///
+/// The text is 6,287 characters. Showing it inline is what produced an
+/// uncontained wall that overflowed the page, so the card leads with a
+/// `mwpq10194523…4fc777a801` preview, keeps the copy button beside it, and puts
+/// the full text behind a toggle in a bounded scroll area.
+fn pq_card(app: &mut App, ui: &mut Ui) {
+    theme::panel_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(
+            RichText::new("Post-Quantum MDW (mwpq1\u{2026})")
+                .font(theme::font_medium(15.0))
                 .color(theme::ink()),
         );
         ui.add_space(4.0);
         theme::hint(
             ui,
-            "The same wallet's mwpq1… address. Legacy MDW moves into it through the \
-             turnstile: from block 87,000 the legacy pool only pays out, and after \
-             block 130,200 it does not pay at all. Value here is spent with lattice \
-             keys, so a broken elliptic curve does not touch it.",
+            "The primary MDW address from block 87,000. Value here is spent with lattice keys, \
+             so a broken elliptic curve does not touch it. Legacy MDW moves into it through the \
+             turnstile: after block 130,200 the legacy pool pays nothing at all.",
         );
         ui.add_space(6.0);
         match app.pq_address.clone() {
             Some(pq) => {
-                ui.add(egui::Label::new(RichText::new(&pq).monospace().size(10.5)).wrap());
-                ui.add_space(4.0);
-                let now = ui.input(|i| i.time);
-                let copied = app.copied_at.map(|t| now - t < 1.5).unwrap_or(false);
-                if ui
-                    .button(if copied { "Copied" } else { "Copy PQ address" })
-                    .clicked()
-                {
-                    ui.ctx().copy_text(pq.clone());
-                    app.copied_at = Some(now);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(crate::views::pq::preview(&pq))
+                            .monospace()
+                            .size(14.0)
+                            .color(theme::bright()),
+                    );
+                    if ui
+                        .add(egui::Button::new(RichText::new("Copy PQ Address").strong()))
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(pq.clone());
+                        app.pq_notice = "PQ address copied.".into();
+                    }
+                });
+                if let Some(b) = app.pq_balance.clone() {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Confirmed PQ").color(theme::muted()));
+                        ui.label(theme::mono(mdw(b.confirmed)).size(12.0).color(theme::ink()));
+                        ui.label(RichText::new(format!("in {} coin(s)", b.coin_count)).size(11.0).color(theme::muted()));
+                        if b.migrating > 0 {
+                            ui.label(theme::mono(format!("\u{b7} {} migrating", mdw(b.migrating))).size(11.0).color(theme::amber()));
+                        }
+                    });
                 }
+                egui::CollapsingHeader::new("Show full address")
+                    .id_salt("pq_full_address")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(150.0)
+                            .id_salt("pq_address_scroll")
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(RichText::new(&pq).monospace().size(10.0))
+                                        .wrap(),
+                                );
+                            });
+                        if ui.button("Copy PQ Address").clicked() {
+                            ui.ctx().copy_text(pq.clone());
+                            app.pq_notice = "PQ address copied.".into();
+                        }
+                    });
             }
-            None => theme::hint(ui, "Not loaded yet — unlock the wallet and reopen this tab."),
+            None => theme::hint(ui, "Not loaded yet \u{2014} unlock the wallet and reopen this tab."),
+        }
+        if !app.pq_notice.is_empty() {
+            ui.label(RichText::new(app.pq_notice.clone()).size(12.0).color(theme::green()));
         }
     });
+}
 
+fn received_list(app: &mut App, ui: &mut Ui) {
     theme::heading(ui, "Received");
     let rows: Vec<_> = app.mwb_history.iter().filter(|h| h.incoming).take(10).cloned().collect();
     theme::panel_frame().show(ui, |ui| {
@@ -354,7 +471,7 @@ fn receive_mdw(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
                 if h.full_weight_confirmations.is_some() {
                     status.on_hover_text(m::FULL_WEIGHT_HINT);
                 }
-                ui.label(RichText::new(if h.time > 0 { ago(h.time) } else { "—".into() }).size(11.0).color(theme::muted()));
+                ui.label(RichText::new(if h.time > 0 { ago(h.time) } else { "\u{2014}".into() }).size(11.0).color(theme::muted()));
                 m::explorer_button(
                     ui,
                     "explorer",

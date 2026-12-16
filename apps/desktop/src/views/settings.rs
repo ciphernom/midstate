@@ -98,9 +98,10 @@ pub fn show(app: &mut App, ui: &mut Ui, status: &WalletStatus) {
             ui.add_space(10.0);
             theme::hint(
                 ui,
-                "MDW: scans midwimble for this wallet's MDW account again, from a block. Use it if \
-                 an MDW payment seems missing; midwimble's own wallets find the same coins from \
-                 your phrase. It waits while a payment or swap is under way.",
+                "MDW: scans midwimble for this wallet's MDW account again, from a block, and rewinds \
+                 the PQ scanner to the same height. Use it if an MDW payment seems missing. Enter 0 \
+                 to scan from the start (a full PQ rescan below the 87,000 fork included); it waits \
+                 while a payment or swap is under way.",
             );
             ui.add_space(4.0);
             ui.horizontal(|ui| {

@@ -1,4 +1,4 @@
-use crate::app::{App, Tab};
+use crate::app::{App, CoinsTab, Tab};
 use crate::theme::{self, ago, fmt_duration, send_timeline, short_hex, units};
 use crate::views::mdw::{self as m, mdw};
 use eframe::egui::{self, FontId, RichText, Ui};
@@ -208,12 +208,11 @@ fn recent_rows(app: &App) -> Vec<Recent> {
     v
 }
 
-/// MDW beside MDS: the account's balance, or how to add it.
+/// MDW beside MDS: the PQ balance once the chain is past the fork, the legacy
+/// balance before it, and what is left of the legacy pool either way.
 fn mdw_money(app: &mut App, ui: &mut Ui) {
     let Some(a) = app.mwb_account.clone() else { return };
-    if a.node.is_none() {
-        return;
-    }
+    let Some(n) = a.node.clone() else { return };
     ui.add_space(4.0);
     if !a.enabled {
         ui.horizontal(|ui| {
@@ -223,6 +222,77 @@ fn mdw_money(app: &mut App, ui: &mut Ui) {
                 app.recv_asset = 1;
             }
         });
+        return;
+    }
+    let pq_era = midstate_walletd::mwb_trade::legacy_send_paused(n.height);
+    let pq = app.pq_balance.clone().unwrap_or_default();
+    if pq_era {
+        // Past the fork the spendable MDW is the PQ balance; the legacy figure
+        // is a migration queue, and saying "MDW spendable" for it would tell
+        // someone they can send value the legacy path cannot move.
+        ui.columns(4, |c| {
+            theme::stat(&mut c[0], "PQ MDW spendable", &m::plain(pq.confirmed), "MDW");
+            theme::stat(&mut c[1], "PQ coins", &units(pq.coin_count as u64), "spendable");
+            let pending = pq.pending_out + pq.migrating;
+            theme::stat(
+                &mut c[2],
+                "Pending PQ",
+                &m::plain(pending),
+                if pending > 0 { "sends, migrations" } else { "none" },
+            );
+            theme::stat(
+                &mut c[3],
+                "Legacy MDW (migrate to PQ)",
+                &m::plain(a.spendable),
+                if a.stuck > 0 {
+                    "some over the burn cap"
+                } else if a.spendable > 0 {
+                    "click to migrate"
+                } else {
+                    "none"
+                },
+            );
+        });
+        if a.spendable > 0 {
+            ui.horizontal(|ui| {
+                theme::hint(
+                    ui,
+                    &format!(
+                        "{} legacy MDW cannot be paid out after block {}; it can be migrated into the PQ set.",
+                        m::plain(a.spendable),
+                        theme::units(midstate_walletd::mwb_trade::MW_PQ_FROM)
+                    ),
+                );
+                if ui.link(RichText::new("Migrate \u{2192}").size(12.0)).clicked() {
+                    app.tab = Tab::Coins;
+                    app.coins_tab = CoinsTab::Mdw;
+                }
+            });
+            if a.stuck > 0 {
+                ui.label(
+                    RichText::new(format!(
+                        "{} of that is in {} coin(s) over the 100 MDW burn cap: a legacy output is \
+                         burned whole and cannot be split, so those stay in the legacy pool until \
+                         consensus changes.",
+                        m::mdw(a.stuck),
+                        a.stuck_coins
+                    ))
+                    .size(11.5)
+                    .color(theme::amber()),
+                );
+            }
+        }
+        if pq.scanned_height < pq.tip {
+            ui.label(
+                RichText::new(format!(
+                    "Finding your PQ coins: scanned {} of {}.",
+                    theme::units(pq.scanned_height),
+                    theme::units(pq.tip)
+                ))
+                .size(11.5)
+                .color(theme::muted()),
+            );
+        }
         return;
     }
     ui.columns(4, |c| {

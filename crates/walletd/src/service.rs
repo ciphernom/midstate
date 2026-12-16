@@ -2094,26 +2094,35 @@ impl Service {
         };
         let mut state = crate::pq::PqState::load(&w.data)?;
         let view = mwb.lact_view();
-        let from = state.scanned_height;
-        if from >= view.tip {
-            // Nothing new. Still settle the pending list against the pool.
-            let live: Vec<[u8; 32]> = view.mempool.iter().map(|t| t.id).collect();
-            let own: Vec<[u8; 32]> = self.pq_pending.iter().copied().collect();
-            self.pq_pending = crate::pq::retain_pending(&own, &live).into_iter().collect();
-            return Ok(());
+        let live: Vec<[u8; 32]> = view.mempool.iter().map(|t| t.id).collect();
+        // Fetch before the scan because the call is async and the scan is not.
+        // The count is the same one `tick_once` derives: its start is
+        // `scan_start(state.scanned_height)`, which is where `from` comes from.
+        let from = crate::pq::scan_start(state.scanned_height);
+        let mut blocks = Vec::new();
+        if from < view.tip {
+            let count = (view.tip - from).min(midwimble::node::MAX_LACT_BLOCKS_PER_QUERY as u64) as u32;
+            blocks = mwb.lact_blocks(from, count).await?;
         }
-        let count = (view.tip - from).min(midwimble::node::MAX_LACT_BLOCKS_PER_QUERY as u64) as u32;
-        let blocks = mwb.lact_blocks(from, count).await?;
-        let report = crate::pq::sync_into(&identity, &mut state, &view.utxos, count, |_, _| {
-            Ok(blocks)
-        })?;
-        if report.found > 0 || report.pruned > 0 {
+        let mut pending: Vec<[u8; 32]> = self.pq_pending.iter().copied().collect();
+        let report = crate::pq::tick_once(
+            &identity,
+            &mut state,
+            view.tip,
+            &view.utxos,
+            &live,
+            &mut pending,
+            |_, _| Ok(blocks),
+        )?;
+        self.pq_pending = pending.into_iter().collect();
+        // Save whenever anything moved, which includes a pass that advanced the
+        // watermark over empty heights: persisting only on `found || pruned` is
+        // what pinned a fresh wallet to height 0 forever, because the empty
+        // range it kept rescanning never found anything to save.
+        if report.changed {
             state.save(&mut w.data);
             w.save()?;
         }
-        let live: Vec<[u8; 32]> = view.mempool.iter().map(|t| t.id).collect();
-        let own: Vec<[u8; 32]> = self.pq_pending.iter().copied().collect();
-        self.pq_pending = crate::pq::retain_pending(&own, &live).into_iter().collect();
         Ok(())
     }
 
@@ -2158,6 +2167,8 @@ impl Service {
             tip: view.tip,
             mempool_txs: view.mempool.len(),
             pending_txs: pending.len(),
+            pending_out: state.pending_out(),
+            migrating: state.migrating(),
             error: view.error.clone(),
         })
     }
@@ -2212,6 +2223,20 @@ impl Service {
         let tx = crate::pq::transfer_refs(&identity, &live, &to_addr, amount, fee, &mut rng)?;
         let id = mwb.submit_lact_tx(tx).await?;
         self.pq_pending.insert(id);
+        // The coins it spends are pruned as soon as a block takes it, so the
+        // payment is recorded here or it is lost from the wallet's history.
+        if let Some(w) = self.wallet.as_mut() {
+            let mut state = crate::pq::PqState::load(&w.data)?;
+            state.record(crate::pq::PqEvent::pending_send(
+                id,
+                amount,
+                fee,
+                to.trim().to_string(),
+                now_secs(),
+            ));
+            state.save(&mut w.data);
+            w.save()?;
+        }
         Ok(id)
     }
 
@@ -2285,6 +2310,20 @@ impl Service {
                 .await?;
             self.pq_pending.insert(mint_id);
             report.mints.push(mint_id);
+            // Record the bundle as pending: its legacy coins are spent by the
+            // burn, so once the mint lands there is no other trace of where the
+            // PQ coin came from. One save per bundle, because an earlier bundle
+            // is already submitted when a later one fails.
+            if let Some(w) = self.wallet.as_mut() {
+                let mut state = crate::pq::PqState::load(&w.data)?;
+                state.record(crate::pq::PqEvent::pending_migration(
+                    mint_id,
+                    bundle.iter().map(|c| c.value).sum(),
+                    now_secs(),
+                ));
+                state.save(&mut w.data);
+                w.save()?;
+            }
         }
         Ok(report)
     }

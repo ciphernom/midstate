@@ -349,6 +349,20 @@ impl Service {
         let tip = node.as_ref().map_or(0, |n| n.height);
         let account = &self.mwb.store.account;
         let b = account.balance(tip);
+        // What a migration would actually do, from the same split the action
+        // uses: the coins it can burn pack into bundles, and the ones over the
+        // cap are counted and named apart rather than folded into a total the
+        // action will refuse.
+        let spend: Vec<_> = account
+            .coins
+            .iter()
+            .filter(|c| c.spendable_at(tip))
+            .filter_map(|c| c.to_spendable().ok())
+            .collect();
+        let part = crate::pq::split_migration(spend);
+        let migrate_bundles = crate::pq::migration_bundles(&part.eligible)
+            .map(|b| b.len())
+            .unwrap_or(0);
         MwbAccountView {
             enabled: self.mwb.keys.is_some(),
             address: self.mwb.keys.as_ref().map(|k| k.address().encode()),
@@ -359,6 +373,11 @@ impl Service {
             node,
             coins: account.coins.iter().filter(|c| c.spent_height.is_none()).count(),
             spendable_coins: account.spendable_values(tip),
+            migrate_bundles,
+            migrate_total: part.eligible.iter().map(|c| c.value).sum(),
+            stuck_coins: part.skipped.len(),
+            stuck: part.skipped.iter().map(|c| c.value).sum(),
+            migration_cap: crate::MIGRATION_CAP,
         }
     }
 
@@ -425,6 +444,42 @@ impl Service {
         }
         let tip = self.mwb_tip().unwrap_or(0);
         let mut rows = self.mwb.store.account.history(tip, &self.mwb_swap_outputs());
+        // The PQ half of the same wallet: its rewards, migrations, sends and
+        // receipts. These live in the wallet's PQ state rather than the legacy
+        // account's ledger, and a spent PQ coin is pruned from it, so a PQ
+        // payment would otherwise vanish from the wallet's record.
+        if let Some(w) = self.wallet.as_ref() {
+            if let Ok(pq) = crate::pq::PqState::load(&w.data) {
+                for e in &pq.events {
+                    rows.push(crate::api::MwbHistoryView {
+                        kind: format!("pq {}", e.kind.as_str()),
+                        amount: e.amount,
+                        fee: e.fee,
+                        incoming: e.kind.incoming(),
+                        height: (e.height > 0).then_some(e.height),
+                        time: e.time,
+                        status: match e.status {
+                            crate::pq::PqStatus::Pending => "pending",
+                            crate::pq::PqStatus::Confirmed => "confirmed",
+                            crate::pq::PqStatus::Failed => "failed",
+                        }
+                        .into(),
+                        full_weight_confirmations: None,
+                        to: (!e.to.is_empty()).then(|| e.to.clone()),
+                        output: (e.outpoint != [0u8; 32]).then(|| hex::encode(e.outpoint)),
+                        kernel: None,
+                        swap: None,
+                    });
+                }
+                // The account's own order, with the PQ rows in it: pending
+                // first, then newest block first.
+                rows.sort_by(|a, b| {
+                    let key =
+                        |r: &crate::api::MwbHistoryView| (r.status == "pending", r.height.unwrap_or(0), r.time);
+                    key(b).cmp(&key(a))
+                });
+            }
+        }
         if let Some(h) = self.mwb_node.as_ref() {
             // Coins found before the account kept block times: ask the chain.
             for r in rows.iter_mut().filter(|r| r.time == 0 && r.incoming) {
@@ -487,6 +542,17 @@ impl Service {
             "a swap is under way: rescan once it has finished"
         );
         self.mwb.store.account.rescan_from(from);
+        // The same account's PQ half scans the payloads, and its watermark has
+        // to move with the rescan: a mint below the watermark is never looked at
+        // again. `0` means "never scanned" to the scanner and starts at `H_PQ`;
+        // a rescan from the start asks for a real scan, so it stores 1 (genesis
+        // cannot carry a PQ payload). Coins already found are kept: the scan
+        // re-finds them and the set prunes what is spent.
+        if let Some(w) = self.wallet.as_mut() {
+            let mut pq = crate::pq::PqState::load(&w.data)?;
+            pq.scanned_height = if from == 0 { 1 } else { from };
+            pq.save(&mut w.data);
+        }
         self.mwb_save()
     }
 

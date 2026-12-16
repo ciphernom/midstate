@@ -145,6 +145,44 @@ pub struct PqCoinRecord {
     pub height: u64,
 }
 
+/// One entry of the wallet's PQ ledger history: a coin it found, a transfer it
+/// sent, or a migration it queued.
+///
+/// Plain data for the same reason as [`PqCoinRecord`]: the root crate cannot
+/// name `midwimble`'s ledger types, so the strings are parsed by `walletd::pq`.
+/// A record with `status == "pending"` is one this wallet submitted and has not
+/// seen mined yet; the scan settles it by transaction id, which is why the id is
+/// stored rather than only the outpoint.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PqEventRecord {
+    /// The PQ transaction id (for a migration, the mint's; for a send, the
+    /// transfer's). Also the key the scan settles a pending entry by.
+    pub id: [u8; 32],
+    /// "mined" | "migrated" | "received" | "sent".
+    #[serde(default)]
+    pub kind: String,
+    /// What arrived, or what was paid (the fee apart).
+    #[serde(default)]
+    pub amount: u64,
+    #[serde(default)]
+    pub fee: u64,
+    /// The block that holds it; 0 while it is pending.
+    #[serde(default)]
+    pub height: u64,
+    /// The block's timestamp; 0 while it is pending.
+    #[serde(default)]
+    pub time: u64,
+    /// Who a send paid.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub to: String,
+    /// Our output's outpoint, for an entry that created one.
+    #[serde(default)]
+    pub outpoint: [u8; 32],
+    /// "pending" | "confirmed" | "failed".
+    #[serde(default)]
+    pub status: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WalletData {
     /// Receiving keys (not yet associated with a value).
@@ -171,6 +209,10 @@ pub struct WalletData {
     /// here.
     #[serde(default)]
     pub pq_scanned_height: u64,
+    /// The wallet's PQ ledger history: coins found, sends made, migrations
+    /// queued. Newest last; `PqEventRecord` carries the status.
+    #[serde(default)]
+    pub pq_events: Vec<PqEventRecord>,
 
     // ── HD derivation state ─────────────────────────────────────────────
     // These fields are None/0 for legacy (pre-HD) wallets.
@@ -238,6 +280,7 @@ impl WalletData {
             last_scan_height: 0,
             pq_coins: Vec::new(),
             pq_scanned_height: 0,
+            pq_events: Vec::new(),
             master_seed: None,
             next_wots_index: 0,
             next_mss_index: 0,

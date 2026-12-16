@@ -190,11 +190,16 @@ pub fn account_gate(app: &mut App, ui: &mut Ui, ctx: &egui::Context) -> bool {
     false
 }
 
-/// What an MDW history entry is, in a word.
+/// What an MDW history entry is, in a word. The PQ kinds say which ledger they
+/// came from, so a reward and a migration are never read as the same thing.
 pub fn kind_label(kind: &str) -> &str {
     match kind {
         "swap" => "bought",
         "swap lock" => "into swap",
+        "pq mined" => "PQ MINED",
+        "pq migrated" => "MIGRATED",
+        "pq sent" => "PQ SENT",
+        "pq received" => "PQ RECEIVED",
         other => other,
     }
 }

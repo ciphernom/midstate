@@ -54,7 +54,7 @@ use midwimble::core::mw::builder::Spendable;
 use midwimble::core::mw::stealth::StealthAddress;
 use midwimble::core::mw::transaction::Transaction;
 use midwimble::core::types::LactBatch;
-use midstate::wallet::{PqCoinRecord, WalletData};
+use midstate::wallet::{PqCoinRecord, PqEventRecord, WalletData};
 
 /// Domain the PQ master seed is hashed from.
 ///
@@ -185,14 +185,31 @@ impl PqCoin {
     }
 }
 
-/// Every coin in `batch` that is ours, at `height`.
+/// A coin the scan found, with the transaction that created it.
+///
+/// [`PqCoin`] alone cannot say what the transaction was (a coinbase, a mint, a
+/// transfer), and the wallet's history needs that to label a reward apart from
+/// a migration. Keeping the pair here rather than widening `PqCoin` leaves the
+/// spending path — which only cares about value and opening — untouched.
+pub struct ScannedCoin {
+    pub coin: PqCoin,
+    /// The PQ transaction id that created it.
+    pub tx: [u8; 32],
+    pub kind: LactKind,
+}
+
+/// Every output in `batch` that is ours, at `height`, with its transaction.
 ///
 /// # Postconditions
 /// - `Ok(coins)` with one entry per output of `batch` that opens under
 ///   `identity.scan_key()`, each carrying the outpoint the set stores it under.
 /// - An output that does not open is someone else's, and is skipped silently —
 ///   that is the whole point of a sealed opening: it is not an oracle.
-pub fn scan_batch(identity: &PqIdentity, batch: &LactBatch, height: u64) -> Result<Vec<PqCoin>> {
+pub fn scan_batch_detailed(
+    identity: &PqIdentity,
+    batch: &LactBatch,
+    height: u64,
+) -> Result<Vec<ScannedCoin>> {
     let scan = identity.scan_key();
     let mut found = Vec::new();
     for tx in &batch.txs {
@@ -207,16 +224,29 @@ pub fn scan_batch(identity: &PqIdentity, batch: &LactBatch, height: u64) -> Resu
             else {
                 continue;
             };
-            found.push(PqCoin {
-                outpoint: output_outpoint(&txid, index),
-                value,
-                commitment: output.coin.u.clone(),
-                opening,
-                height,
+            found.push(ScannedCoin {
+                coin: PqCoin {
+                    outpoint: output_outpoint(&txid, index),
+                    value,
+                    commitment: output.coin.u.clone(),
+                    opening,
+                    height,
+                },
+                tx: txid,
+                kind: tx.kind,
             });
         }
     }
     Ok(found)
+}
+
+/// [`scan_batch_detailed`] without the transaction, for callers that only want
+/// the coins.
+pub fn scan_batch(identity: &PqIdentity, batch: &LactBatch, height: u64) -> Result<Vec<PqCoin>> {
+    Ok(scan_batch_detailed(identity, batch, height)?
+        .into_iter()
+        .map(|s| s.coin)
+        .collect())
 }
 
 /// What the wallet can spend, in base units.
@@ -466,15 +496,236 @@ fn spend_placeholder_address() -> StealthAddress {
     WalletKeys::random().address()
 }
 
-/// What a wallet knows about the PQ ledger: the coins it found and how far it
-/// has looked.
+/// What one PQ ledger entry is.
+///
+/// The four ways value appears in or leaves this wallet's PQ half. `Mined` and
+/// `Migrated` are both incoming, but they are not the same story: a mined coin
+/// is new subsidy, a migrated one is legacy value that came through the
+/// turnstile. The History tab labels them apart for that reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PqKind {
+    /// A PQ coinbase reward.
+    Mined,
+    /// A turnstile mint: legacy value burned and re-minted at our address.
+    Migrated,
+    /// A PQ transfer that paid us.
+    Received,
+    /// A PQ transfer we sent.
+    Sent,
+}
+
+impl PqKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PqKind::Mined => "mined",
+            PqKind::Migrated => "migrated",
+            PqKind::Received => "received",
+            PqKind::Sent => "sent",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "mined" => Some(PqKind::Mined),
+            "migrated" => Some(PqKind::Migrated),
+            "received" => Some(PqKind::Received),
+            "sent" => Some(PqKind::Sent),
+            _ => None,
+        }
+    }
+
+    /// Whether the entry brought value in, as the history filters ask.
+    pub fn incoming(self) -> bool {
+        !matches!(self, PqKind::Sent)
+    }
+
+    /// The kind a ledger transaction is, when its output opened to us.
+    fn of_tx(kind: LactKind) -> Self {
+        match kind {
+            LactKind::Coinbase => PqKind::Mined,
+            LactKind::Mint => PqKind::Migrated,
+            LactKind::Transfer => PqKind::Received,
+        }
+    }
+}
+
+/// Where a PQ ledger entry stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PqStatus {
+    /// Submitted to the pool, not seen in a block yet.
+    Pending,
+    /// In a block.
+    Confirmed,
+    /// Left the pool without ever appearing in a block we scanned.
+    Failed,
+}
+
+impl PqStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PqStatus::Pending => "pending",
+            PqStatus::Confirmed => "confirmed",
+            PqStatus::Failed => "failed",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "pending" => Some(PqStatus::Pending),
+            "confirmed" => Some(PqStatus::Confirmed),
+            "failed" => Some(PqStatus::Failed),
+            _ => None,
+        }
+    }
+}
+
+/// One entry of the wallet's PQ ledger history.
+///
+/// Persisted with the wallet (`PqEventRecord`) because a spent coin is pruned
+/// from [`PqState::coins`] and the payment it made would otherwise vanish from
+/// the wallet's record. The transaction id is the key that settles a pending
+/// entry: the scan sees that id in a block and fills in the height and time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PqEvent {
+    pub id: [u8; 32],
+    pub kind: PqKind,
+    pub amount: u64,
+    pub fee: u64,
+    /// The block that holds it; 0 while pending.
+    pub height: u64,
+    /// That block's timestamp; 0 while pending.
+    pub time: u64,
+    /// Who a send paid, empty otherwise.
+    pub to: String,
+    /// Our output's outpoint, for an entry that created one.
+    pub outpoint: [u8; 32],
+    pub status: PqStatus,
+}
+
+impl PqEvent {
+    /// A send this wallet submitted: pending until a block holds it.
+    pub fn pending_send(id: [u8; 32], amount: u64, fee: u64, to: String, time: u64) -> Self {
+        PqEvent {
+            id,
+            kind: PqKind::Sent,
+            amount,
+            fee,
+            height: 0,
+            time,
+            to,
+            outpoint: [0u8; 32],
+            status: PqStatus::Pending,
+        }
+    }
+
+    /// A migration this wallet queued: the mint id is the transaction id.
+    pub fn pending_migration(id: [u8; 32], amount: u64, time: u64) -> Self {
+        PqEvent {
+            id,
+            kind: PqKind::Migrated,
+            amount,
+            fee: 0,
+            height: 0,
+            time,
+            to: String::new(),
+            outpoint: [0u8; 32],
+            status: PqStatus::Pending,
+        }
+    }
+
+    /// A coin the scan found, already in a block.
+    fn found(id: [u8; 32], kind: PqKind, coin: &PqCoin, time: u64) -> Self {
+        PqEvent {
+            id,
+            kind,
+            amount: coin.value,
+            fee: 0,
+            height: coin.height,
+            time,
+            to: String::new(),
+            outpoint: coin.outpoint,
+            status: PqStatus::Confirmed,
+        }
+    }
+
+    /// Marks the entry mined in `height` at `time`.
+    fn confirm(&mut self, height: u64, time: u64) {
+        if self.status == PqStatus::Pending {
+            self.status = PqStatus::Confirmed;
+            self.height = height;
+            self.time = time;
+        }
+    }
+
+    fn from_record(r: &PqEventRecord) -> Result<Self> {
+        let kind = PqKind::from_str(&r.kind)
+            .ok_or_else(|| anyhow!("PQ history entry {}: unknown kind {:?}", hex::encode(r.id), r.kind))?;
+        let status = PqStatus::from_str(&r.status)
+            .ok_or_else(|| anyhow!("PQ history entry {}: unknown status {:?}", hex::encode(r.id), r.status))?;
+        Ok(PqEvent {
+            id: r.id,
+            kind,
+            amount: r.amount,
+            fee: r.fee,
+            height: r.height,
+            time: r.time,
+            to: r.to.clone(),
+            outpoint: r.outpoint,
+            status,
+        })
+    }
+
+    fn record(&self) -> PqEventRecord {
+        PqEventRecord {
+            id: self.id,
+            kind: self.kind.as_str().into(),
+            amount: self.amount,
+            fee: self.fee,
+            height: self.height,
+            time: self.time,
+            to: self.to.clone(),
+            outpoint: self.outpoint,
+            status: self.status.as_str().into(),
+        }
+    }
+}
+
+/// The most history entries a wallet keeps. Old confirmed entries fall off the
+/// front; pending ones are never dropped, because a pending send is what the
+/// balance and the UI still answer for.
+pub const MAX_PQ_EVENTS: usize = 1_000;
+
+/// The first height a fresh wallet scans.
+///
+/// PQ value cannot exist below `H_PQ` for any path this wallet offers: the PQ
+/// coinbase is refused before activation, and a legacy burn is only legal as
+/// part of a migration (a whole-UTXO spend into an unspendable output). A
+/// wallet that has never scanned (`0`) therefore starts at the fork rather than
+/// walking 87,000 empty payloads first — the crawl that left the panel reading
+/// `Scanned 0 / 87,679` forever. A rescan the user starts explicitly may ask
+/// for anything, `0` included: it stores `1`, which is below the fork and is
+/// scanned like any other height.
+pub fn scan_start(scanned_height: u64) -> u64 {
+    if scanned_height == 0 {
+        midstate::pool::MW_PQ_FROM
+    } else {
+        scanned_height
+    }
+}
+
+/// What a wallet knows about the PQ ledger: the coins it found, what it did,
+/// and how far it has looked.
 ///
 /// This is the piece that lives in the wallet file. Holding it apart from the
 /// identity is deliberate: the identity is derived and never stored, the coins
 /// are found and cannot be re-derived without a rescan.
 pub struct PqState {
     pub coins: Vec<PqCoin>,
-    /// Next height to scan. `0` for a wallet that has never synced.
+    /// The wallet's own record of what moved. Persisted beside the coins.
+    pub events: Vec<PqEvent>,
+    /// Next height to scan. `0` for a wallet that has never synced; a rescan
+    /// from the start sets `1`, so "never scanned" and "scan everything" are
+    /// not the same number.
     pub scanned_height: u64,
 }
 
@@ -482,6 +733,7 @@ impl Default for PqState {
     fn default() -> Self {
         PqState {
             coins: Vec::new(),
+            events: Vec::new(),
             scanned_height: 0,
         }
     }
@@ -494,15 +746,21 @@ impl PqState {
     /// - `Ok` for a wallet that has never scanned (an empty set at height 0),
     ///   and for one whose file predates these fields, which is the same thing.
     /// - `Err` if a stored record is malformed — a mask or commitment of the
-    ///   wrong shape. Refusing is right: a coin restored with a broken opening
-    ///   would be offered for spending and then fail.
+    ///   wrong shape, or a history entry whose kind or status is unknown.
+    ///   Refusing is right: a coin restored with a broken opening would be
+    ///   offered for spending and then fail.
     pub fn load(data: &WalletData) -> Result<PqState> {
         let mut coins = Vec::with_capacity(data.pq_coins.len());
         for record in &data.pq_coins {
             coins.push(coin_from_record(record)?);
         }
+        let mut events = Vec::with_capacity(data.pq_events.len());
+        for record in &data.pq_events {
+            events.push(PqEvent::from_record(record)?);
+        }
         Ok(PqState {
             coins,
+            events,
             scanned_height: data.pq_scanned_height,
         })
     }
@@ -510,10 +768,12 @@ impl PqState {
     /// Writes this state back into the wallet's data, replacing what was there.
     ///
     /// # Postconditions
-    /// - `data.pq_coins` holds one record per coin and `pq_scanned_height` is
-    ///   this state's. The caller saves the wallet; this only fills it in.
+    /// - `data.pq_coins` holds one record per coin, `data.pq_events` one per
+    ///   history entry, and `pq_scanned_height` is this state's. The caller
+    ///   saves the wallet; this only fills it in.
     pub fn save(&self, data: &mut WalletData) {
         data.pq_coins = self.coins.iter().map(record_of).collect();
+        data.pq_events = self.events.iter().map(PqEvent::record).collect();
         data.pq_scanned_height = self.scanned_height;
     }
 
@@ -527,6 +787,24 @@ impl PqState {
         self.coins.len()
     }
 
+    /// Value sent to the pool that no block has taken yet.
+    pub fn pending_out(&self) -> u64 {
+        self.events
+            .iter()
+            .filter(|e| e.kind == PqKind::Sent && e.status == PqStatus::Pending)
+            .map(|e| e.amount)
+            .sum()
+    }
+
+    /// Value queued for migration that has not been minted yet.
+    pub fn migrating(&self) -> u64 {
+        self.events
+            .iter()
+            .filter(|e| e.kind == PqKind::Migrated && e.status == PqStatus::Pending)
+            .map(|e| e.amount)
+            .sum()
+    }
+
     /// The coins a payment of `amount + fee` could be built from.
     pub fn covering(&self, amount: u64, fee: u64) -> Option<Vec<&PqCoin>> {
         let needed = amount.checked_add(fee)?;
@@ -535,6 +813,26 @@ impl PqState {
             return None;
         }
         Some(self.coins.iter().collect())
+    }
+
+    /// Adds a history entry and keeps the list bounded.
+    ///
+    /// Pending entries are always kept: a send waiting for a block is what the
+    /// balance still answers for. Old confirmed entries fall off the front.
+    pub fn record(&mut self, event: PqEvent) {
+        self.events.push(event);
+        while self.events.len() > MAX_PQ_EVENTS {
+            let first_confirmed = self
+                .events
+                .iter()
+                .position(|e| e.status != PqStatus::Pending);
+            match first_confirmed {
+                Some(i) => {
+                    self.events.remove(i);
+                }
+                None => break,
+            }
+        }
     }
 }
 
@@ -553,6 +851,99 @@ pub fn retain_pending(pending: &[[u8; 32]], mempool: &[[u8; 32]]) -> Vec<[u8; 32
         }
     }
     out
+}
+
+/// Marks pending history entries failed when their transaction left the pool
+/// without a block taking it.
+///
+/// # Postconditions
+/// - Only runs when `caught_up` (the scan has reached the chain's tip): before
+///   that, an entry missing from the pool may simply be mined in a block the
+///   scan has not read yet, and calling it failed would be wrong.
+/// - A pending entry whose id is not in `mempool` becomes [`PqStatus::Failed`].
+/// - Returns whether anything changed, so the caller knows to save.
+pub fn fail_absent(state: &mut PqState, mempool: &[[u8; 32]], caught_up: bool) -> bool {
+    if !caught_up {
+        return false;
+    }
+    let live: std::collections::HashSet<[u8; 32]> = mempool.iter().copied().collect();
+    let mut changed = false;
+    for event in state.events.iter_mut().filter(|e| e.status == PqStatus::Pending) {
+        if !live.contains(&event.id) {
+            event.status = PqStatus::Failed;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// What one pass of the PQ scanner did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TickReport {
+    /// Whether the wallet must be saved: the watermark moved, a coin was found
+    /// or pruned, or an entry changed state. **A pass that found nothing still
+    /// has to drive a save when it advanced the watermark** — that was the
+    /// `Scanned 0 / 87,679` bug.
+    pub changed: bool,
+    pub found: usize,
+    pub pruned: usize,
+    /// The watermark after the pass.
+    pub scanned_to: u64,
+    /// Whether the scan has reached `tip`.
+    pub caught_up: bool,
+}
+
+/// One bounded scan pass over the payloads from the wallet's watermark.
+///
+/// `tip` is the height of the *next* block (midwimble's `/state.height`), so
+/// the payloads to read are `from .. tip`. `fetch` must return exactly the
+/// count it is asked for, `None` for a height that carried no payload.
+///
+/// # Postconditions
+/// - `state.scanned_height` starts at [`scan_start`] of the stored watermark
+///   and advances by the pass's range, whether or not the range held a coin.
+/// - `*pending` keeps the ids `mempool` still holds (this wallet's own).
+/// - Pending entries whose id left the pool are marked [`PqStatus::Failed`]
+///   only when the scan has caught up; before that they may simply be mined in
+///   a block the scan has not read.
+/// - `changed` is true whenever anything above moved, which is exactly when
+///   the caller must persist the wallet.
+pub fn tick_once<F>(
+    identity: &PqIdentity,
+    state: &mut PqState,
+    tip: u64,
+    set: &LactUtxoSet,
+    mempool: &[[u8; 32]],
+    pending: &mut Vec<[u8; 32]>,
+    fetch: F,
+) -> Result<TickReport>
+where
+    F: FnOnce(u64, u32) -> Result<Vec<Option<LactBatch>>>,
+{
+    let from = scan_start(state.scanned_height);
+    state.scanned_height = from;
+    let mut out = TickReport {
+        scanned_to: from,
+        ..TickReport::default()
+    };
+    if from >= tip {
+        out.changed = fail_absent(state, mempool, true);
+        out.caught_up = true;
+        *pending = retain_pending(pending, mempool);
+        return Ok(out);
+    }
+    let count = (tip - from).min(midwimble::node::MAX_LACT_BLOCKS_PER_QUERY as u64) as u32;
+    let report = sync_into(identity, state, set, count, fetch)?;
+    let caught_up = state.scanned_height >= tip;
+    let failed = fail_absent(state, mempool, caught_up);
+    out.found = report.found;
+    out.pruned = report.pruned;
+    out.scanned_to = state.scanned_height;
+    out.caught_up = caught_up;
+    out.changed =
+        report.found > 0 || report.pruned > 0 || failed || state.scanned_height != from;
+    *pending = retain_pending(pending, mempool);
+    Ok(out)
 }
 
 /// What one sync pass did, for a log line or a status call.
@@ -610,10 +1001,49 @@ where
     for (offset, block) in blocks.into_iter().enumerate() {
         let Some(block) = block else { continue };
         let height = from + offset as u64;
-        for coin in scan_batch(identity, &block, height)? {
-            if !state.coins.iter().any(|c| c.outpoint == coin.outpoint) {
+        let time = block.batch.timestamp;
+        for scanned in scan_batch_detailed(identity, &block, height)? {
+            let coin = scanned.coin;
+            // A pending entry of ours that this transaction settles takes the
+            // block's height and time, and the outpoint when it created one:
+            // a migration's mint is the same entry that was queued, not a
+            // second row beside it.
+            let mut settled_pending = false;
+            {
+                let settled = state
+                    .events
+                    .iter_mut()
+                    .find(|e| e.id == scanned.tx && e.status == PqStatus::Pending);
+                if let Some(event) = settled {
+                    event.confirm(height, time);
+                    event.outpoint = coin.outpoint;
+                    settled_pending = true;
+                }
+            }
+            let known = state.coins.iter().any(|c| c.outpoint == coin.outpoint);
+            // One entry per output of ours. A transaction can only be repeated
+            // across a reorg, and the outpoint is what makes the entry unique.
+            let recorded = state.events.iter().any(|e| e.outpoint == coin.outpoint);
+            if !recorded && !settled_pending {
+                let kind = PqKind::of_tx(scanned.kind);
+                let event = PqEvent::found(scanned.tx, kind, &coin, time);
+                state.record(event);
+            }
+            if !known {
                 state.coins.push(coin);
                 report.found += 1;
+            }
+        }
+        // A send creates no output of ours, so it is settled by id alone.
+        for tx in &block.txs {
+            if let Ok(id) = tx.id() {
+                for event in state
+                    .events
+                    .iter_mut()
+                    .filter(|e| e.id == id && e.status == PqStatus::Pending)
+                {
+                    event.confirm(height, time);
+                }
             }
         }
     }
@@ -712,6 +1142,13 @@ mod tests {
 
     fn wallet_seed() -> [u8; 32] {
         [7u8; 32]
+    }
+
+    /// A wallet file with nothing in it: the shape `serde` writes and an older
+    /// file loads as.
+    fn empty_wallet() -> WalletData {
+        serde_json::from_value(serde_json::json!({ "coins": [], "pending": [] }))
+            .expect("an empty wallet file")
     }
 
     /// A spendable legacy coin, only as far as a migration looks at it.
@@ -984,6 +1421,7 @@ mod tests {
         };
         let state = PqState {
             coins: scan_batch(&me, &batch, 7).expect("scan"),
+            events: Vec::new(),
             scanned_height: 8,
         };
         assert_eq!(state.balance(), 123_000);
@@ -1158,6 +1596,276 @@ mod tests {
         let burn = bundle.burn_commitment().expect("burn commitment");
         assert_eq!(bundle.value().expect("value"), value);
         assert_ne!(burn, [0u8; 32]);
+    }
+
+    /// A wallet that has never scanned starts at the fork, not at genesis. A
+    /// rescan the user asked for keeps the height it asked from.
+    #[test]
+    fn a_fresh_scan_starts_at_the_fork() {
+        let fork = midstate::pool::MW_PQ_FROM;
+        assert_eq!(scan_start(0), fork, "never scanned: begin at activation");
+        assert_eq!(scan_start(1), 1, "a rescan from the start scans from 1");
+        assert_eq!(scan_start(86_000), 86_000, "an explicit height is honoured");
+        assert_eq!(scan_start(fork + 10), fork + 10);
+        assert!(fork > 0);
+    }
+
+    /// The `Scanned 0 / 87,679` regression: an empty range advances the
+    /// watermark, and the pass reports that the wallet must be saved.
+    ///
+    /// Before the fix the pass advanced `state` in memory but the service saved
+    /// only on `found || pruned`, so the next tick reloaded the wallet at 0 and
+    /// rescanned the same empty range forever.
+    #[test]
+    fn an_empty_pass_advances_the_watermark_and_asks_to_be_saved() {
+        let me = PqIdentity::from_wallet_seed(&wallet_seed());
+        let ctx = context();
+        let set = LactUtxoSet::new(ctx);
+        let mut state = PqState::default();
+        let mut pending = Vec::new();
+        let fork = midstate::pool::MW_PQ_FROM;
+
+        // 32 empty payloads from the fork, with 32 more behind the tip.
+        let report = tick_once(
+            &me,
+            &mut state,
+            fork + 64,
+            &set,
+            &[],
+            &mut pending,
+            |from, count| {
+                assert_eq!((from, count), (fork, 32), "streams from the fork, one query");
+                Ok(vec![None; 32])
+            },
+        )
+        .expect("an empty pass is not an error");
+        assert!(report.changed, "an advanced watermark must be persisted");
+        assert_eq!(report.found, 0);
+        assert_eq!(state.scanned_height, fork + 32);
+        assert!(!report.caught_up);
+
+        // The round trip the service performs: save, reload, resume.
+        let mut data = empty_wallet();
+        state.save(&mut data);
+        let mut again = PqState::load(&data).expect("reload");
+        assert_eq!(again.scanned_height, fork + 32, "the watermark survived");
+
+        let report = tick_once(
+            &me,
+            &mut again,
+            fork + 64,
+            &set,
+            &[],
+            &mut pending,
+            |from, count| {
+                assert_eq!((from, count), (fork + 32, 32), "the next range follows it");
+                Ok(vec![None; 32])
+            },
+        )
+        .expect("second pass");
+        assert_eq!(again.scanned_height, fork + 64);
+        assert!(report.caught_up, "reached the tip");
+    }
+
+    /// A scan across the fork finds a PQ coinbase and a turnstile mint, labels
+    /// them apart, settles the pending migration by its mint id, and lands both
+    /// coins in the balance.
+    #[test]
+    fn a_scan_across_the_fork_finds_a_reward_and_a_migration() {
+        let mut rng = TestRng { state: 9_401 };
+        let ctx = context();
+        let me = PqIdentity::from_wallet_seed(&wallet_seed());
+        let fork = midstate::pool::MW_PQ_FROM;
+
+        // Height fork: a coinbase paying us 1,000.
+        let (coin, opening) = Coin::create(&ctx, 1_000, &mut rng).expect("coin");
+        let reward = LactTx::coinbase(
+            &ctx,
+            1_000,
+            &PayRef { coin: &coin, opening: &opening, to: &me.address() },
+            &mut rng,
+        )
+        .expect("coinbase");
+
+        // Height fork+1: a turnstile mint paying us 500.
+        let note = BurnNote {
+            value: 500,
+            mask: [3u8; 32],
+            recipient: BurnNote::recipient_of(&me.address()),
+        };
+        let burn = note.output().expect("burn output").commitment;
+        let (mint_coin, mint_opening) = Coin::create(&ctx, 500, &mut rng).expect("coin");
+        let mint = LactTx::mint(
+            &ctx,
+            MintTicket { burn, recipient: note.recipient },
+            &me.address(),
+            &PayRef { coin: &mint_coin, opening: &mint_opening, to: &me.address() },
+            &mut rng,
+        )
+        .expect("mint");
+
+        let blocks = vec![
+            Some(LactBatch { batch: Batch::genesis().clone(), txs: vec![reward] }),
+            Some(LactBatch { batch: Batch::genesis().clone(), txs: vec![mint.clone()] }),
+        ];
+        // The chain's set holds both outputs.
+        let mut set = LactUtxoSet::new(ctx.clone());
+        for (height, block) in (fork..).zip(&blocks) {
+            for s in scan_batch_detailed(&me, block.as_ref().unwrap(), height).expect("scan") {
+                set.insert(
+                    s.coin.outpoint,
+                    midwimble::core::lact::ledger::LactUtxo {
+                        commitment: s.coin.commitment.clone(),
+                        spend_pk: me.spend_pk(),
+                        value: Some(s.coin.value),
+                        height: Some(height as u32),
+                    },
+                );
+            }
+        }
+
+        let mut state = PqState::default();
+        // The wallet queued this migration before the block took it.
+        state.record(PqEvent::pending_migration(mint.id().expect("id"), 500, 0));
+        let mut pending = vec![mint.id().expect("id")];
+        let mempool = vec![mint.id().expect("id")];
+        let report = tick_once(&me, &mut state, fork + 2, &set, &mempool, &mut pending, |_, _| {
+            Ok(blocks.clone())
+        })
+        .expect("scan");
+
+        assert_eq!(report.found, 2, "the reward and the mint");
+        assert_eq!(state.balance(), 1_500);
+        assert_eq!(state.scanned_height, fork + 2);
+        assert_eq!(state.events.len(), 2, "the queued migration is the same entry, not a second");
+        assert_eq!(state.events[0].kind, PqKind::Migrated);
+        assert_eq!(state.events[0].status, PqStatus::Confirmed, "settled by its mint id");
+        assert_eq!(state.events[0].height, fork + 1);
+        assert_ne!(state.events[0].outpoint, [0u8; 32], "and it took the mint's outpoint");
+        assert_eq!(state.events[1].kind, PqKind::Mined);
+        assert_eq!(state.events[1].amount, 1_000);
+        assert_eq!(pending, mempool, "the mint is still in the pool");
+        assert_eq!(state.migrating(), 0, "nothing is migrating once it is mined");
+    }
+
+    /// A send is settled by its transaction id even though it creates no
+    /// output of ours, and its coins are pruned from the balance.
+    #[test]
+    fn a_sent_transfer_is_settled_by_its_id_and_its_coin_is_pruned() {
+        let mut rng = TestRng { state: 9_402 };
+        let ctx = context();
+        let me = PqIdentity::from_wallet_seed(&wallet_seed());
+        let stranger = PqIdentity::from_wallet_seed(&[9u8; 32]);
+        let fork = midstate::pool::MW_PQ_FROM;
+
+        let (coin, opening) = Coin::create(&ctx, 1_000, &mut rng).expect("coin");
+        let reward = LactTx::coinbase(
+            &ctx,
+            1_000,
+            &PayRef { coin: &coin, opening: &opening, to: &me.address() },
+            &mut rng,
+        )
+        .expect("coinbase");
+        let reward_block = LactBatch { batch: Batch::genesis().clone(), txs: vec![reward] };
+
+        let mut set = LactUtxoSet::new(ctx.clone());
+        // The chain's set holds the reward before the wallet scans it.
+        for s in scan_batch_detailed(&me, &reward_block, fork).expect("scan") {
+            set.insert(
+                s.coin.outpoint,
+                midwimble::core::lact::ledger::LactUtxo {
+                    commitment: s.coin.commitment.clone(),
+                    spend_pk: me.spend_pk(),
+                    value: Some(s.coin.value),
+                    height: Some(fork as u32),
+                },
+            );
+        }
+        let mut state = PqState::default();
+        let mut pending = Vec::new();
+        tick_once(&me, &mut state, fork + 1, &set, &[], &mut pending, |_, _| {
+            Ok(vec![Some(reward_block.clone())])
+        })
+        .expect("find the coin");
+        assert_eq!(state.balance(), 1_000);
+
+        // Spend it: 900 to a stranger, 100 fee.
+        let tx = transfer_refs(&me, &[&state.coins[0]], &stranger.address(), 900, 100, &mut rng)
+            .expect("transfer");
+        let id = tx.id().expect("id");
+        state.record(PqEvent::pending_send(id, 900, 100, "mwpq1stranger".into(), 0));
+        assert_eq!(state.pending_out(), 900);
+
+        // The block that takes it spends our coin and pays nobody we can open.
+        let send_block = LactBatch { batch: Batch::genesis().clone(), txs: vec![tx] };
+        // The chain's set no longer holds the coin the transfer spent.
+        let spent_set = LactUtxoSet::new(ctx.clone());
+        let mut pending = vec![id];
+        let report = tick_once(&me, &mut state, fork + 2, &spent_set, &[], &mut pending, |_, _| {
+            Ok(vec![Some(send_block.clone())])
+        })
+        .expect("scan the send");
+        assert_eq!(report.pruned, 1, "the spent coin left the balance");
+        assert_eq!(state.balance(), 0);
+        let sent = state.events.iter().find(|e| e.kind == PqKind::Sent).expect("the send");
+        assert_eq!(sent.status, PqStatus::Confirmed);
+        assert_eq!(sent.height, fork + 1);
+        assert_eq!(state.pending_out(), 0);
+    }
+
+    /// A pending entry whose id left the pool without a block is failed, but
+    /// only once the scan has caught up: before that it may simply be mined in
+    /// a block the scanner has not read.
+    #[test]
+    fn a_missing_pending_entry_fails_only_once_caught_up() {
+        let me = PqIdentity::from_wallet_seed(&wallet_seed());
+        let set = LactUtxoSet::new(context());
+        let fork = midstate::pool::MW_PQ_FROM;
+        let id = [4u8; 32];
+
+        let mut state = PqState::default();
+        state.record(PqEvent::pending_send(id, 10, 1, "mwpq1x".into(), 0));
+        let mut pending = vec![id];
+
+        // Behind the tip and short of the fork: the pool is empty, but the
+        // scan has not caught up, so the entry stays pending.
+        let report = tick_once(&me, &mut state, fork + 64, &set, &[], &mut pending, |_, _| {
+            Ok(vec![None; 32])
+        })
+        .expect("behind");
+        assert!(!report.caught_up);
+        assert_eq!(state.events[0].status, PqStatus::Pending, "not failed while behind");
+
+        // Two more passes reach the tip; now the missing id is a failure.
+        let report = tick_once(&me, &mut state, fork + 64, &set, &[], &mut pending, |_, _| {
+            Ok(vec![None; 32])
+        })
+        .expect("caught up");
+        assert!(report.caught_up);
+        assert!(report.changed, "the status change must be persisted");
+        assert_eq!(state.events[0].status, PqStatus::Failed);
+    }
+
+    /// The wallet's PQ history survives a save and reload, kind and status
+    /// included.
+    #[test]
+    fn pq_history_survives_a_reload() {
+        let mut data = empty_wallet();
+        let mut state = PqState { scanned_height: 87_010, ..PqState::default() };
+        state.record(PqEvent::pending_send([1u8; 32], 250, 7, "mwpq1abc".into(), 1_700));
+        state.record(PqEvent::pending_migration([2u8; 32], 100, 1_701));
+        state.save(&mut data);
+
+        let json = serde_json::to_vec(&data).expect("serialize");
+        let reloaded: WalletData = serde_json::from_slice(&json).expect("reload");
+        let again = PqState::load(&reloaded).expect("load");
+        assert_eq!(again.scanned_height, 87_010);
+        assert_eq!(again.events.len(), 2);
+        assert_eq!(again.events[0].kind, PqKind::Sent);
+        assert_eq!(again.events[0].status, PqStatus::Pending);
+        assert_eq!(again.events[0].amount, 250);
+        assert_eq!(again.events[0].to, "mwpq1abc");
+        assert_eq!(again.events[1].kind, PqKind::Migrated);
     }
 }
 

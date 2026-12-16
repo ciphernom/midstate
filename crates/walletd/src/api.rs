@@ -73,7 +73,7 @@ pub struct Balance {
 /// Separate from [`Balance`] rather than summed into it: a PQ coin is not a
 /// legacy coin, it is spendable only by an ML-DSA key, and a UI that added the
 /// two would tell someone they can send value the legacy send path cannot move.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PqBalance {
     /// The wallet's `mwpq1…` receive address.
     pub address: String,
@@ -89,6 +89,12 @@ pub struct PqBalance {
     /// Of those, how many this wallet submitted and has not seen settle.
     #[serde(default)]
     pub pending_txs: usize,
+    /// Value this wallet sent that no block has taken yet.
+    #[serde(default)]
+    pub pending_out: u64,
+    /// Legacy value queued for migration that has not been minted yet.
+    #[serde(default)]
+    pub migrating: u64,
     /// Set when the node reports its PQ set out of step with the chain; PQ work
     /// is refused while it is set.
     pub error: Option<String>,
@@ -1456,6 +1462,23 @@ pub struct MwbAccountView {
     /// `mwb_account::send_fee` and `max_send` price a send from.
     #[serde(default)]
     pub spendable_coins: Vec<u64>,
+    /// How many bundles a migration of the eligible coins would take: one
+    /// burn-and-mint pair each, one block each. `0` when nothing is eligible.
+    #[serde(default)]
+    pub migrate_bundles: usize,
+    /// What those bundles move in all.
+    #[serde(default)]
+    pub migrate_total: u64,
+    /// Spendable coins over one block's burn cap, and what they hold. A legacy
+    /// output is burned whole and, from `H_PQ`, no legacy change is allowed, so
+    /// these cannot be migrated at all until consensus changes.
+    #[serde(default)]
+    pub stuck_coins: usize,
+    #[serde(default)]
+    pub stuck: u64,
+    /// One block's burn cap, in base units, so the UI never hardcodes 100 MDW.
+    #[serde(default)]
+    pub migration_cap: u64,
 }
 
 /// One entry of the MDW account's history.
@@ -1794,6 +1817,8 @@ mod tests {
             tip: 40,
             mempool_txs: 3,
             pending_txs: 1,
+            pending_out: 250_000,
+            migrating: 75_000,
             error: None,
         };
         let json = serde_json::to_string(&view).expect("serialize");
@@ -1801,6 +1826,8 @@ mod tests {
         assert_eq!(back.address, view.address);
         assert_eq!(back.confirmed, view.confirmed);
         assert_eq!(back.pending_txs, 1);
+        assert_eq!(back.pending_out, 250_000);
+        assert_eq!(back.migrating, 75_000);
         assert_eq!(back.error, None);
 
         // A payload from a build without the field.
@@ -1815,5 +1842,7 @@ mod tests {
         });
         let back: PqBalance = serde_json::from_value(older).expect("an older client's view loads");
         assert_eq!(back.pending_txs, 0, "absent means none");
+        assert_eq!(back.pending_out, 0);
+        assert_eq!(back.migrating, 0);
     }
 }

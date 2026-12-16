@@ -917,13 +917,17 @@ impl App {
                     }
                 };
                 // A coin over one block's burn cap stays behind: say what, how
-                // much, and that it is not coming with the rest.
+                // much, and why it is not coming with the rest.
                 if r.skipped_coins > 0 {
                     self.pq_notice.push_str(&format!(
-                        " {} coin(s) holding {} were left behind: a block burns at most 100 MDW, \
-                         and a legacy output is burned whole.",
+                        " {} coin(s) holding {} cannot be migrated: a legacy output is burned \
+                         whole, one block burns at most {}, and past block {} legacy change is \
+                         refused, so a single coin over the cap cannot be split. It stays in the \
+                         legacy pool until consensus changes.",
                         r.skipped_coins,
-                        crate::views::mdw::mdw(r.skipped)
+                        crate::views::mdw::mdw(r.skipped),
+                        crate::views::mdw::mdw(midstate_walletd::MIGRATION_CAP),
+                        midstate_walletd::mwb_trade::MW_PQ_FROM
                     ));
                 }
                 self.go(ctx, Action::LoadPqBalance);
@@ -1579,6 +1583,9 @@ impl eframe::App for App {
             if t - self.mwb_account_last_poll > 4.0 {
                 self.mwb_account_last_poll = t;
                 self.go(ctx, Action::LoadMwbAccount);
+                // The PQ half changes as the scanner catches up, so poll it on
+                // the same clock rather than only on unlock and after an action.
+                self.go(ctx, Action::LoadPqBalance);
             }
         }
         // MDW history feeds the Dashboard, Send, Receive and History tabs;

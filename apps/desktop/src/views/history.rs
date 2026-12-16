@@ -319,9 +319,9 @@ fn coin_list(ui: &mut Ui, label: &str, ids: &[String]) {
 
 fn matches_mdw(h: &MwbHistoryView, ix: usize) -> bool {
     match ix {
-        1 => h.kind == "received",
-        2 => h.kind == "sent",
-        3 => h.kind == "mined",
+        1 => matches!(h.kind.as_str(), "received" | "refund" | "pq received" | "pq migrated"),
+        2 => matches!(h.kind.as_str(), "sent" | "swap lock" | "pq sent"),
+        3 => matches!(h.kind.as_str(), "mined" | "pq mined"),
         4 => h.kind == "swap" || h.kind == "refund" || h.kind == "swap lock",
         _ => true,
     }
