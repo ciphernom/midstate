@@ -1,6 +1,6 @@
 [package]
 name = "midstate"
-version = "7.1.6"
+version = "7.1.7"
 edition = "2021"
 
 [dependencies]
