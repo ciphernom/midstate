@@ -245,7 +245,9 @@ fn mdw_money(app: &mut App, ui: &mut Ui) {
                 "Legacy MDW (migrate to PQ)",
                 &m::plain(a.spendable),
                 if a.stuck > 0 {
-                    "some over the burn cap"
+                    "some stranded over the cap"
+                } else if a.waiting > 0 {
+                    "unlocks at the cap raise"
                 } else if a.spendable > 0 {
                     "click to migrate"
                 } else {
@@ -268,14 +270,32 @@ fn mdw_money(app: &mut App, ui: &mut Ui) {
                     app.coins_tab = CoinsTab::Mdw;
                 }
             });
+            if a.waiting > 0 {
+                ui.label(
+                    RichText::new(format!(
+                        "{} of that is in {} coin(s) between the {} a block may burn now and the {} \
+                         it will burn from block {}: a legacy output is burned whole and cannot be \
+                         split, so they move when the cap rises.",
+                        m::mdw(a.waiting),
+                        a.waiting_coins,
+                        m::mdw(a.migration_cap),
+                        m::mdw(a.migration_cap_next),
+                        theme::units(midstate_walletd::H_BURN_CAP_RAISE)
+                    ))
+                    .size(11.5)
+                    .color(theme::muted()),
+                );
+            }
             if a.stuck > 0 {
                 ui.label(
                     RichText::new(format!(
-                        "{} of that is in {} coin(s) over the 100 MDW burn cap: a legacy output is \
-                         burned whole and cannot be split, so those stay in the legacy pool until \
-                         consensus changes.",
+                        "{} of that is in {} coin(s) over the {} the cap reaches at block {}: a \
+                         legacy output is burned whole and cannot be split, so those cannot be \
+                         migrated at any height.",
                         m::mdw(a.stuck),
-                        a.stuck_coins
+                        a.stuck_coins,
+                        m::mdw(if a.migration_cap_next > 0 { a.migration_cap_next } else { a.migration_cap }),
+                        theme::units(midstate_walletd::H_BURN_CAP_RAISE)
                     ))
                     .size(11.5)
                     .color(theme::amber()),

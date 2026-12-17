@@ -15,14 +15,20 @@
 //! migration is one-way by construction, so the button asks first and says what
 //! it does — every eligible legacy coin, into this address, with no way back.
 //!
-//! A block may burn at most [`midstate_walletd::MIGRATION_CAP`], so a balance
-//! over it cannot go in one block: the wallet packs the coins into bundles of at
-//! most that and submits one burn-and-mint pair per bundle, each waiting for its
-//! own block. The panel says how many before the button is pressed, from the
-//! same split the action performs. A single coin over the cap cannot be packed
-//! at all — a legacy output is burned whole and, from `H_PQ`, no legacy change
-//! output is allowed, so it cannot be split either — and the panel says that
-//! plainly instead of promising bundles the action will refuse.
+//! A block may burn at most [`midstate_walletd::migration_cap`] of its own
+//! height, so a balance over it cannot go in one block: the wallet packs the
+//! coins into bundles of at most that and submits one burn-and-mint pair per
+//! bundle, each waiting for its own block. The panel says how many before the
+//! button is pressed, from the same split the action performs. A single coin over
+//! the cap cannot be packed at all — a legacy output is burned whole and, from
+//! `H_PQ`, no legacy change output is allowed, so it cannot be split either — and
+//! the panel says that plainly instead of promising bundles the action will
+//! refuse.
+//!
+//! The cap is not one number for all time: it rises at
+//! [`midstate_walletd::H_BURN_CAP_RAISE`]. A coin over today's cap and inside the
+//! raised one is *waiting*, not stuck, and the panel names the block that changes
+//! that; only a coin over the raised cap is stranded.
 
 use std::cell::RefCell;
 
@@ -383,7 +389,10 @@ struct Sweep {
     bundles: usize,
     stuck: u64,
     stuck_coins: usize,
+    waiting: u64,
+    waiting_coins: usize,
     cap: u64,
+    cap_next: u64,
     spendable: u64,
 }
 
@@ -394,21 +403,44 @@ fn sweep(app: &App) -> Sweep {
         bundles: a.migrate_bundles,
         stuck: a.stuck,
         stuck_coins: a.stuck_coins,
-        cap: if a.migration_cap > 0 { a.migration_cap } else { midstate_walletd::MIGRATION_CAP },
+        waiting: a.waiting,
+        waiting_coins: a.waiting_coins,
+        // Both caps come from the account's own view, which derives them from
+        // the node's height. There is no 100 MDW fallback: a stale constant is
+        // what made the panel report a coin as stranded on the block that
+        // migrates it.
+        cap: a.migration_cap,
+        cap_next: a.migration_cap_next,
         spendable: a.spendable,
     }
 }
 
+/// What is waiting, and the block that stops it waiting.
+fn waiting_explanation(s: &Sweep) -> String {
+    format!(
+        "{} coin(s) holding {} are waiting for block {}: a block burns at most {} today, and a \
+         legacy output is burned whole with no change, so a coin over the cap cannot be split. At \
+         block {} the cap rises to {} and the migration moves them.",
+        s.waiting_coins,
+        mdw::mdw(s.waiting),
+        theme::units(midstate_walletd::H_BURN_CAP_RAISE),
+        mdw::mdw(s.cap),
+        theme::units(midstate_walletd::H_BURN_CAP_RAISE),
+        mdw::mdw(s.cap_next)
+    )
+}
+
+/// What no height can move: over the cap the raise brings.
 fn stuck_explanation(s: &Sweep) -> String {
     format!(
-        "{} coin(s) holding {} cannot be migrated. A legacy output is burned whole, one block burns \
-         at most {}, and since block {} a legacy transaction may not keep change \u{2014} so a single \
-         coin over the cap cannot be split either. It stays in the legacy pool until consensus \
-         raises the cap or exempts a single burn; it cannot be moved before the pool seals at \
-         130,200.",
+        "{} coin(s) holding {} cannot be migrated at any height. A legacy output is burned whole, \
+         the cap reaches {} at block {}, and since block {} a legacy transaction may not keep \
+         change \u{2014} so a single coin over the raised cap cannot be split either. It stays in \
+         the legacy pool until the pool seals at 130,200.",
         s.stuck_coins,
         mdw::mdw(s.stuck),
-        mdw::mdw(s.cap),
+        if s.cap_next > 0 { mdw::mdw(s.cap_next) } else { mdw::mdw(s.cap) },
+        theme::units(midstate_walletd::H_BURN_CAP_RAISE),
         theme::units(midstate_walletd::mwb_trade::MW_PQ_FROM)
     )
 }
@@ -426,6 +458,10 @@ fn migration_panel(app: &mut App, ui: &mut Ui) {
         .small()
         .color(ui.visuals().weak_text_color()),
     );
+    if s.waiting_coins > 0 {
+        ui.add_space(4.0);
+        ui.label(RichText::new(waiting_explanation(&s)).size(12.0).color(theme::muted()));
+    }
     if s.stuck_coins > 0 {
         ui.add_space(4.0);
         ui.label(RichText::new(stuck_explanation(&s)).size(12.0).color(theme::amber()));
@@ -434,12 +470,28 @@ fn migration_panel(app: &mut App, ui: &mut Ui) {
     if s.spendable == 0 {
         ui.label(RichText::new("No spendable legacy coins to migrate.").color(ui.visuals().weak_text_color()));
     } else if s.total == 0 {
-        // Every spendable coin is over the cap: nothing a block can burn.
-        ui.label(
-            RichText::new("Nothing can be migrated: every spendable legacy coin is over one block's burn cap.")
-                .size(12.5)
-                .color(theme::amber()),
-        );
+        // Every spendable coin is over the cap in force now: either the raise
+        // moves them (waiting) or nothing does (stranded), and which one it is
+        // is the difference between "come back at block 105,000" and "this can
+        // never move".
+        let (text, colour) = if s.stuck_coins == 0 {
+            (
+                format!(
+                    "Nothing can be migrated yet: every spendable legacy coin is over one block's \
+                     burn cap of {}, and the raise at block {} is what moves them.",
+                    mdw::mdw(s.cap),
+                    theme::units(midstate_walletd::H_BURN_CAP_RAISE)
+                ),
+                theme::muted(),
+            )
+        } else {
+            (
+                "Nothing can be migrated: every spendable legacy coin is over the cap the raise                  brings."
+                    .to_string(),
+                theme::amber(),
+            )
+        };
+        ui.label(RichText::new(text).size(12.5).color(colour));
     } else if !form.confirm {
         let label = if s.bundles > 1 {
             format!("Migrate {} in {} bundles \u{2026}", mdw::mdw(s.total), s.bundles)
@@ -450,7 +502,9 @@ fn migration_panel(app: &mut App, ui: &mut Ui) {
             form.confirm = true;
         }
         if s.stuck_coins > 0 {
-            theme::hint(ui, "The coins named above stay behind; the rest moves.");
+            theme::hint(ui, "The stranded coins named above stay behind; the rest moves.");
+        } else if s.waiting_coins > 0 {
+            theme::hint(ui, "The waiting coins named above stay behind until the cap rises.");
         }
     } else {
         ui.label(
@@ -492,8 +546,17 @@ fn migration_notice(app: &mut App, ui: &mut Ui) {
             ui.label(RichText::new(mdw::mdw(s.spendable)).strong().color(theme::ink()));
             if s.stuck > 0 {
                 ui.label(
-                    RichText::new(format!("({} stuck over the burn cap)", mdw::mdw(s.stuck)))
+                    RichText::new(format!("({} stranded over the raised cap)", mdw::mdw(s.stuck)))
                         .color(theme::amber()),
+                );
+            } else if s.waiting > 0 {
+                ui.label(
+                    RichText::new(format!(
+                        "({} waiting for block {})",
+                        mdw::mdw(s.waiting),
+                        theme::units(midstate_walletd::H_BURN_CAP_RAISE)
+                    ))
+                    .color(theme::muted()),
                 );
             }
         });

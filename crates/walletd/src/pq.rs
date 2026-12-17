@@ -425,51 +425,76 @@ pub fn migrate(
 }
 
 /// The bundles [`migrate`] is called with: whole spendable coins packed into
-/// groups of at most midwimble's per-block burn cap
-/// ([`midwimble::core::turnstile::MAX_TURNSTILE_BURN_PER_BLOCK`], 100 MDW).
+/// groups of at most the per-block burn cap in force at `height`
+/// ([`crate::migration_cap`]: 100 MDW below block 105,000, 1,000 MDW from it).
 ///
-/// A burn keeps no change and each bundle needs its own block, so the packing
-/// is the whole of the split. A single coin over the cap is refused before
-/// anything is built, naming the one fix that exists: a legacy send-to-self
-/// that divides it, which is only possible before `H_PQ`.
-pub fn migration_bundles(spend: &[Spendable]) -> Result<Vec<Vec<Spendable>>> {
-    midwimble::wallet::pq::migration_chunks(
-        spend,
-        midwimble::core::turnstile::MAX_TURNSTILE_BURN_PER_BLOCK,
-    )
+/// A burn keeps no change and each bundle needs its own block, so the packing is
+/// the whole of the split. `height` is the block that would carry the migration —
+/// the node's next block — and it decides the cap as well as explaining a
+/// refusal, so a coin can be over the cap today and inside it after the raise
+/// without either answer being wrong.
+pub fn migration_bundles(spend: &[Spendable], height: u64) -> Result<Vec<Vec<Spendable>>> {
+    midwimble::wallet::pq::migration_chunks(spend, height)
 }
 
-/// A spendable set split for one migration: what a block can burn, and what none
-/// can.
+/// A spendable set split for one migration: what a block can burn now, what a
+/// later block will be able to burn, and what no block can ever burn.
 ///
 /// Named fields rather than a tuple on purpose. `Iterator::partition` returns
 /// `(matching, non-matching)`, and destructuring that positionally is how the
 /// first cut of this shipped with the halves swapped: it skipped every coin that
 /// could move and tried to move only the ones that cannot. A caller cannot now
-/// pick the wrong field by position.
+/// pick the wrong field by position — and there are three fields, so a positional
+/// reading would not compile either.
 pub struct MigrationPartition {
-    /// Coins a block may burn: at most [`crate::MIGRATION_CAP`] each, so
-    /// [`migration_bundles`] accepts them.
+    /// Coins a block may burn at this height: at most [`crate::migration_cap`]
+    /// each, so [`migration_bundles`] accepts them.
     pub eligible: Vec<Spendable>,
-    /// Coins no block can burn: over the cap. A legacy output is spent whole and
-    /// keeps no change, so these are unmigratable by construction — and after
-    /// `H_PQ` unsplittable, since every legacy output must be a burn.
+    /// Coins over today's cap but inside the one the raise brings: a block at
+    /// [`crate::H_BURN_CAP_RAISE`] can burn these, so they are not stranded —
+    /// they are not yet movable. Empty at or after the raise.
+    pub waiting: Vec<Spendable>,
+    /// Coins over every cap the schedule reaches: a legacy output is spent whole
+    /// and keeps no change, so these are unmigratable by construction — and
+    /// after `H_PQ` unsplittable, since every legacy output must be a burn.
     pub skipped: Vec<Spendable>,
 }
 
-/// Splits a spendable set into what one migration can move and what no block can
-/// burn, so a single oversized coin cannot strand the rest.
+/// Splits a spendable set into what a block at `height` can burn, what the raise
+/// at [`crate::H_BURN_CAP_RAISE`] will make burnable, and what no block can burn,
+/// so a single oversized coin cannot strand the rest.
+///
+/// The middle class exists because the cap moves. Reporting a 105.999975 MDW coin
+/// as stranded was true below block 105,000 and false from it: the coin the raise
+/// was made for is exactly this one. "Waiting" names the block that changes the
+/// answer, and is empty once it has passed.
 ///
 /// # Postconditions
-/// - Every coin in [`MigrationPartition::eligible`] is `<= MIGRATION_CAP`, so
-///   [`migration_bundles`] accepts it; every coin in
-///   [`MigrationPartition::skipped`] is over it.
-/// - Both halves keep the order they came in.
-pub fn split_migration(spend: Vec<Spendable>) -> MigrationPartition {
-    let (eligible, skipped) = spend
-        .into_iter()
-        .partition(|c| c.value <= crate::MIGRATION_CAP);
-    MigrationPartition { eligible, skipped }
+/// - Every coin in [`MigrationPartition::eligible`] is `<= migration_cap(height)`,
+///   so [`migration_bundles`] accepts it; every coin in
+///   [`MigrationPartition::waiting`] is over that and `<=` the cap at the raise;
+///   every coin in [`MigrationPartition::skipped`] is over both.
+/// - All three keep the order they came in.
+pub fn split_migration(spend: Vec<Spendable>, height: u64) -> MigrationPartition {
+    let cap = crate::migration_cap(height);
+    // The cap the schedule reaches next, or this one if it has already: the
+    // raise is the only step the schedule has left before the seal.
+    let later = if height < crate::H_BURN_CAP_RAISE {
+        crate::migration_cap(crate::H_BURN_CAP_RAISE)
+    } else {
+        cap
+    };
+    let mut part = MigrationPartition { eligible: Vec::new(), waiting: Vec::new(), skipped: Vec::new() };
+    for coin in spend {
+        if coin.value <= cap {
+            part.eligible.push(coin);
+        } else if coin.value <= later {
+            part.waiting.push(coin);
+        } else {
+            part.skipped.push(coin);
+        }
+    }
+    part
 }
 
 /// A mask for a burn, from the wallet's generator.
@@ -1173,7 +1198,10 @@ mod tests {
             spendable(cap / 2),
             spendable(cap * 4 / 10),
         ];
-        let bundles = migration_bundles(&coins).expect("bundles");
+        // Before `H_PQ` the cap is 100 MDW and a split is still possible, which
+        // is the branch the refusal below has to name.
+        let h = midwimble::core::turnstile::H_PQ - 1;
+        let bundles = migration_bundles(&coins, h).expect("bundles");
         assert_eq!(bundles.len(), 2, "{} is more than one block", cap * 15 / 10);
         assert_eq!(bundles[0].len(), 1, "a coin over half the cap takes a bundle alone");
         assert_eq!(bundles[0][0].value, cap * 6 / 10);
@@ -1192,7 +1220,7 @@ mod tests {
 
         // A single coin over the cap cannot be migrated, and the error says the
         // one thing that fixes it.
-        let err = migration_bundles(&[spendable(cap + 1)])
+        let err = migration_bundles(&[spendable(cap + 1)], h)
             .err()
             .expect("over the cap")
             .to_string();
@@ -1220,7 +1248,8 @@ mod tests {
         // Migration bundles still build at the cutover: pq_migrate never
         // consults the legacy-send gate.
         let cap = midwimble::core::turnstile::MAX_TURNSTILE_BURN_PER_BLOCK;
-        let bundles = migration_bundles(&[spendable(cap / 2)]).expect("migration still builds at H_PQ");
+        let bundles = migration_bundles(&[spendable(cap / 2)], midwimble::core::turnstile::H_PQ)
+            .expect("migration still builds at H_PQ");
         assert_eq!(bundles.len(), 1);
     }
 
@@ -1889,17 +1918,20 @@ mod split_migration_tests {
         coins.iter().map(|c| c.value).collect()
     }
 
-    /// The halves must land in the fields their names promise. `partition`
-    /// returns `(matching, non-matching)`, and a positional destructuring of it
-    /// is exactly how the reversed version shipped.
+    /// The classes must land in the fields their names promise. `partition`
+    /// returns `(matching, non-matching)`, and a positional destructuring of it is
+    /// exactly how the reversed version shipped — which is why the split is by
+    /// hand now and the fields are named.
     #[test]
     fn one_coin_over_the_cap_is_skipped_and_the_rest_stays_eligible() {
-        let cap = crate::MIGRATION_CAP;
-        let part = split_migration(vec![coin(5), coin(cap), coin(cap + 1)]);
+        let h = crate::H_BURN_CAP_RAISE;
+        let cap = crate::migration_cap(h);
+        let part = split_migration(vec![coin(5), coin(cap), coin(cap + 1)], h);
         assert_eq!(values(&part.eligible), vec![5, cap], "at the cap, a coin still moves");
         assert_eq!(values(&part.skipped), vec![cap + 1]);
+        assert!(part.waiting.is_empty(), "past the raise nothing waits");
         // What the service hands on is what a migration accepts.
-        let bundles = migration_bundles(&part.eligible).expect("the eligible half migrates");
+        let bundles = migration_bundles(&part.eligible, h).expect("the eligible half migrates");
         assert_eq!(bundles.iter().flatten().count(), 2);
         assert!(bundles.iter().all(|b| b.iter().map(|c| c.value).sum::<u64>() <= cap));
     }
@@ -1908,22 +1940,96 @@ mod split_migration_tests {
     /// skipped, which is the ordinary case and must not be inverted either.
     #[test]
     fn an_all_eligible_wallet_skips_nothing() {
-        let cap = crate::MIGRATION_CAP;
-        let part = split_migration(vec![coin(1), coin(cap / 2), coin(cap)]);
+        let h = crate::H_BURN_CAP_RAISE;
+        let cap = crate::migration_cap(h);
+        let part = split_migration(vec![coin(1), coin(cap / 2), coin(cap)], h);
         assert_eq!(values(&part.eligible), vec![1, cap / 2, cap]);
         assert!(part.skipped.is_empty());
+        assert!(part.waiting.is_empty());
         assert!(!part.eligible.is_empty());
-        assert!(migration_bundles(&part.eligible).is_ok());
+        assert!(migration_bundles(&part.eligible, h).is_ok());
     }
 
-    /// With every coin over the cap there is nothing to move: the service's
-    /// error path, and the half it would have passed on is empty.
+    /// With every coin over every cap there is nothing to move at any height: the
+    /// service's error path, and both halves it would have passed on are empty.
     #[test]
     fn every_coin_over_the_cap_leaves_nothing_eligible() {
-        let cap = crate::MIGRATION_CAP;
-        let part = split_migration(vec![coin(cap + 1), coin(cap + 99)]);
+        let h = crate::H_BURN_CAP_RAISE;
+        let cap = crate::migration_cap(h);
+        let part = split_migration(vec![coin(cap + 1), coin(cap + 99)], h);
         assert!(part.eligible.is_empty());
+        assert!(part.waiting.is_empty());
         assert_eq!(values(&part.skipped), vec![cap + 1, cap + 99]);
         assert_eq!(part.skipped.iter().map(|c| c.value).sum::<u64>(), 2 * cap + 100);
+    }
+
+    /// The coin the raise exists for. 105.999975 MDW is over 100 MDW by a hair, a
+    /// burn keeps no change, and since `H_PQ` a legacy transaction may not create
+    /// one — so below block 105,000 no block can burn it and nothing can split it.
+    /// It is not stranded: it waits, one block before the raise, and moves at it.
+    #[test]
+    fn a_coin_between_the_caps_waits_for_the_raise_and_then_migrates() {
+        const ODD: u64 = 10_599_997_500; // 105.999975 MDW
+        let before = crate::H_BURN_CAP_RAISE - 1;
+
+        let part = split_migration(vec![coin(ODD)], before);
+        assert!(part.eligible.is_empty(), "100 MDW cannot burn it at block {before}");
+        assert_eq!(values(&part.waiting), vec![ODD]);
+        assert!(part.skipped.is_empty(), "it is not stranded: the raise moves it");
+
+        // The node's own refusal names the block that changes the answer.
+        let err = match migration_bundles(&part.waiting, before) {
+            Ok(_) => panic!("over the cap at block {before}, the packer must refuse"),
+            Err(e) => format!("{e}"),
+        };
+        assert!(err.contains("105000"), "the refusal names the raise: {err}");
+
+        let at = split_migration(vec![coin(ODD)], crate::H_BURN_CAP_RAISE);
+        assert_eq!(values(&at.eligible), vec![ODD]);
+        assert!(at.waiting.is_empty(), "the raise is here: nothing waits");
+        let bundles = migration_bundles(&at.eligible, crate::H_BURN_CAP_RAISE).expect("packs");
+        assert_eq!(bundles.iter().flatten().count(), 1);
+    }
+
+    /// A whole 1,000 MDW is exactly the raised cap: waiting one block earlier,
+    /// migratable at the raise. One unit more is stranded at both heights — no
+    /// step of the schedule reaches it, and past `H_PQ` it cannot be split.
+    #[test]
+    fn a_thousand_mdw_migrates_at_the_raise_and_one_unit_more_never_does() {
+        let whole = crate::MAX_TURNSTILE_BURN_PER_BLOCK_V2;
+        let before = crate::H_BURN_CAP_RAISE - 1;
+
+        let part = split_migration(vec![coin(whole), coin(whole + 1)], before);
+        assert!(part.eligible.is_empty());
+        assert_eq!(values(&part.waiting), vec![whole]);
+        assert_eq!(values(&part.skipped), vec![whole + 1]);
+
+        let at = split_migration(vec![coin(whole), coin(whole + 1)], crate::H_BURN_CAP_RAISE);
+        assert_eq!(values(&at.eligible), vec![whole]);
+        assert!(at.waiting.is_empty());
+        assert_eq!(values(&at.skipped), vec![whole + 1], "one unit over is over");
+        let bundles = migration_bundles(&at.eligible, crate::H_BURN_CAP_RAISE).expect("packs");
+        assert_eq!(bundles.len(), 1);
+    }
+
+    /// Below the raise the split is against 100 MDW, not 1,000: a coin at exactly
+    /// 100 MDW is eligible now and a 200 MDW coin waits, and what the service
+    /// would hand the packer is bounded by the smaller cap.
+    #[test]
+    fn before_the_raise_the_split_uses_the_smaller_cap() {
+        let before = crate::H_BURN_CAP_RAISE - 1;
+        let small = crate::MAX_TURNSTILE_BURN_PER_BLOCK;
+        let part = split_migration(vec![coin(small), coin(2 * small)], before);
+        assert_eq!(values(&part.eligible), vec![small]);
+        assert_eq!(values(&part.waiting), vec![2 * small]);
+        assert!(part.skipped.is_empty());
+
+        let bundles = migration_bundles(&part.eligible, before).expect("100 MDW packs");
+        assert_eq!(bundles.len(), 1);
+        assert_eq!(bundles[0][0].value, small);
+        // And the packer refuses the waiting coin at this height, naming the raise.
+        assert!(migration_bundles(&part.waiting, before).is_err());
+        // The same coin packs once the cap is 1,000 MDW.
+        assert!(migration_bundles(&part.waiting, crate::H_BURN_CAP_RAISE).is_ok());
     }
 }

@@ -102,9 +102,9 @@ pub struct PqBalance {
 
 /// What a legacy → PQ migration submitted.
 ///
-/// One entry per bundle: a block may burn at most
-/// [`crate::MIGRATION_CAP`] (100 MDW), so a larger sweep goes out as several
-/// independent burn-and-mint pairs, each waiting for its own block.
+/// One entry per bundle: a block may burn at most [`crate::migration_cap`] of its
+/// own height (100 MDW below block 105,000, 1,000 MDW from it), so a larger sweep
+/// goes out as several independent burn-and-mint pairs, each in its own block.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MigrationReport {
     /// The mint id of each bundle, in submission order. Its burn is the legacy
@@ -112,15 +112,25 @@ pub struct MigrationReport {
     pub mints: Vec<[u8; 32]>,
     /// What the bundles move in all.
     pub total: u64,
-    /// Coins left behind because one block cannot burn them. Non-zero only for a
-    /// legacy output over [`crate::MIGRATION_CAP`], which no block can burn — and
-    /// past `H_PQ` cannot be split either, since every legacy output must be a
-    /// burn.
+    /// Coins left behind because no block can burn them at any height: over the
+    /// 1,000 MDW cap the raise brings.
     #[serde(default)]
     pub skipped_coins: usize,
     /// What those coins hold, in all.
     #[serde(default)]
     pub skipped: u64,
+    /// Coins left behind because they are over the cap *now* and inside the one
+    /// the raise at [`crate::H_BURN_CAP_RAISE`] brings. Nothing is wrong with
+    /// them: they migrate once the cap moves.
+    #[serde(default)]
+    pub waiting_coins: usize,
+    /// What those coins hold, in all.
+    #[serde(default)]
+    pub waiting: u64,
+    /// The per-block cap this migration was shaped by, in base units, so a notice
+    /// can name the rule it was refused under instead of assuming 100 MDW.
+    #[serde(default)]
+    pub cap: u64,
 }
 
 impl MigrationReport {
@@ -1469,16 +1479,27 @@ pub struct MwbAccountView {
     /// What those bundles move in all.
     #[serde(default)]
     pub migrate_total: u64,
-    /// Spendable coins over one block's burn cap, and what they hold. A legacy
-    /// output is burned whole and, from `H_PQ`, no legacy change is allowed, so
-    /// these cannot be migrated at all until consensus changes.
+    /// Spendable coins over every cap the schedule reaches, and what they hold. A
+    /// legacy output is burned whole and, from `H_PQ`, no legacy change is
+    /// allowed, so these cannot be migrated at any height.
     #[serde(default)]
     pub stuck_coins: usize,
     #[serde(default)]
     pub stuck: u64,
-    /// One block's burn cap, in base units, so the UI never hardcodes 100 MDW.
+    /// Spendable coins that are over the cap today and inside the one the raise
+    /// brings, and what they hold: not stuck, just early.
+    #[serde(default)]
+    pub waiting_coins: usize,
+    #[serde(default)]
+    pub waiting: u64,
+    /// The burn cap of the next block, in base units, so the UI never hardcodes
+    /// 100 MDW.
     #[serde(default)]
     pub migration_cap: u64,
+    /// The cap the raise brings, or `0` once it has passed. With
+    /// [`crate::H_BURN_CAP_RAISE`] it lets the UI say when a waiting coin moves.
+    #[serde(default)]
+    pub migration_cap_next: u64,
 }
 
 /// One entry of the MDW account's history.

@@ -407,10 +407,10 @@ impl WalletdHandle {
     /// Migrates this wallet's spendable legacy coins into its own PQ address.
     ///
     /// Sweeps whole coins with no legacy change, so the same call works before
-    /// and after `H_PQ`. A block may burn at most [`crate::MIGRATION_CAP`], so
-    /// the coins are packed into bundles of at most that and each bundle goes
-    /// out as its own burn-and-mint pair. Resolves with the mint id of every
-    /// bundle, which is what the PQ pending list then tracks.
+    /// and after `H_PQ`. A block may burn at most [`crate::migration_cap`] of its
+    /// own height, so the coins are packed into bundles of at most that and each
+    /// bundle goes out as its own burn-and-mint pair. Resolves with the mint id
+    /// of every bundle, which is what the PQ pending list then tracks.
     pub async fn pq_migrate(&self) -> Result<MigrationReport> {
         ask!(self, PqMigrate)
     }
@@ -2267,31 +2267,66 @@ impl Service {
             bail!("no spendable legacy coins to migrate");
         }
         let _ = w;
-        // A block burns at most `MIGRATION_CAP` and a burn keeps no change, so a
-        // coin over it can never be migrated — and past `H_PQ` it cannot be split
-        // either, because every legacy output must be a burn. Such coins are left
-        // behind rather than blocking the sweep: `migration_bundles` refuses the
-        // whole set for one of them, which would strand every coin that could
-        // have moved.
-        let part = crate::pq::split_migration(coins);
+        // A block burns at most the cap of its own height and a burn keeps no
+        // change, so a coin over that cap cannot move in that block — and past
+        // `H_PQ` it cannot be split either, because every legacy output must be
+        // a burn. Such coins are left behind rather than blocking the sweep:
+        // `migration_bundles` refuses the whole set for one of them, which would
+        // strand every coin that could have moved.
+        let cap = crate::migration_cap(tip);
+        let part = crate::pq::split_migration(coins, tip);
         let skipped_total: u64 = part.skipped.iter().map(|c| c.value).sum();
+        let waiting_total: u64 = part.waiting.iter().map(|c| c.value).sum();
         if part.eligible.is_empty() {
+            let over = midwimble::core::types::format_amount(cap);
+            if part.skipped.is_empty() {
+                bail!(
+                    "every spendable legacy coin is over one block's burn cap of {} at block {}: \
+                     {} coin(s), {} in all, are waiting for block {} \u{2014} the cap rises to {} \
+                     there and the migration moves them. A legacy output is burned whole and keeps \
+                     no change, so none of them can be split in the meantime",
+                    over,
+                    tip,
+                    part.waiting.len(),
+                    midwimble::core::types::format_amount(waiting_total),
+                    crate::H_BURN_CAP_RAISE,
+                    midwimble::core::types::format_amount(crate::MAX_TURNSTILE_BURN_PER_BLOCK_V2)
+                );
+            }
             bail!(
-                "every spendable legacy coin is over one block's burn cap of {}: {} coin(s), {} in \
-                 all. A legacy output is burned whole and keeps no change, so none of them can be \
-                 migrated",
-                midwimble::core::types::format_amount(crate::MIGRATION_CAP),
+                "every spendable legacy coin is over one block's burn cap of {} at block {}: {} \
+                 coin(s), {} in all. A legacy output is burned whole and keeps no change, so none \
+                 of them can be migrated{}",
+                over,
+                tip,
                 part.skipped.len(),
-                midwimble::core::types::format_amount(skipped_total)
+                midwimble::core::types::format_amount(skipped_total),
+                if part.waiting.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " \u{2014} {} coin(s) holding {} are inside the {} cap the raise brings at \
+                         block {} and move then",
+                        part.waiting.len(),
+                        midwimble::core::types::format_amount(waiting_total),
+                        midwimble::core::types::format_amount(
+                            crate::MAX_TURNSTILE_BURN_PER_BLOCK_V2
+                        ),
+                        crate::H_BURN_CAP_RAISE
+                    )
+                }
             );
         }
-        let bundles = crate::pq::migration_bundles(&part.eligible)?;
+        let bundles = crate::pq::migration_bundles(&part.eligible, tip)?;
         let mut rng = crate::pq::os_rng();
         let mut report = MigrationReport {
             mints: Vec::with_capacity(bundles.len()),
             total: 0,
             skipped_coins: part.skipped.len(),
             skipped: skipped_total,
+            waiting_coins: part.waiting.len(),
+            waiting: waiting_total,
+            cap,
         };
         for bundle in &bundles {
             let migration = crate::pq::migrate(&identity, bundle, &mut rng)?;

@@ -916,17 +916,33 @@ impl App {
                         )
                     }
                 };
-                // A coin over one block's burn cap stays behind: say what, how
-                // much, and why it is not coming with the rest.
+                // Coins the sweep left behind: say what, how much, and which of
+                // the two reasons — waiting for the raise, or over the cap the
+                // raise brings and so stranded at every height.
+                if r.waiting_coins > 0 {
+                    self.pq_notice.push_str(&format!(
+                        " {} coin(s) holding {} are waiting for block {}: one block burns at most \
+                         {} now, and a legacy output is burned whole with no change, so a coin over \
+                         the cap cannot be split. The cap rises to {} at block {} and the migration \
+                         moves them then.",
+                        r.waiting_coins,
+                        crate::views::mdw::mdw(r.waiting),
+                        midstate_walletd::H_BURN_CAP_RAISE,
+                        crate::views::mdw::mdw(r.cap),
+                        crate::views::mdw::mdw(midstate_walletd::MAX_TURNSTILE_BURN_PER_BLOCK_V2),
+                        midstate_walletd::H_BURN_CAP_RAISE
+                    ));
+                }
                 if r.skipped_coins > 0 {
                     self.pq_notice.push_str(&format!(
-                        " {} coin(s) holding {} cannot be migrated: a legacy output is burned \
-                         whole, one block burns at most {}, and past block {} legacy change is \
-                         refused, so a single coin over the cap cannot be split. It stays in the \
-                         legacy pool until consensus changes.",
+                        " {} coin(s) holding {} cannot be migrated at any height: they are over the \
+                         {} the cap reaches at block {}, and past block {} legacy change is refused, \
+                         so a single coin over the raised cap cannot be split. They stay in the \
+                         legacy pool until it seals.",
                         r.skipped_coins,
                         crate::views::mdw::mdw(r.skipped),
-                        crate::views::mdw::mdw(midstate_walletd::MIGRATION_CAP),
+                        crate::views::mdw::mdw(midstate_walletd::MAX_TURNSTILE_BURN_PER_BLOCK_V2),
+                        midstate_walletd::H_BURN_CAP_RAISE,
                         midstate_walletd::mwb_trade::MW_PQ_FROM
                     ));
                 }

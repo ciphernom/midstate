@@ -359,8 +359,8 @@ impl Service {
             .filter(|c| c.spendable_at(tip))
             .filter_map(|c| c.to_spendable().ok())
             .collect();
-        let part = crate::pq::split_migration(spend);
-        let migrate_bundles = crate::pq::migration_bundles(&part.eligible)
+        let part = crate::pq::split_migration(spend, tip);
+        let migrate_bundles = crate::pq::migration_bundles(&part.eligible, tip)
             .map(|b| b.len())
             .unwrap_or(0);
         MwbAccountView {
@@ -377,7 +377,14 @@ impl Service {
             migrate_total: part.eligible.iter().map(|c| c.value).sum(),
             stuck_coins: part.skipped.len(),
             stuck: part.skipped.iter().map(|c| c.value).sum(),
-            migration_cap: crate::MIGRATION_CAP,
+            waiting_coins: part.waiting.len(),
+            waiting: part.waiting.iter().map(|c| c.value).sum(),
+            migration_cap: crate::migration_cap(tip),
+            migration_cap_next: if tip < crate::H_BURN_CAP_RAISE {
+                crate::migration_cap(crate::H_BURN_CAP_RAISE)
+            } else {
+                0
+            },
         }
     }
 

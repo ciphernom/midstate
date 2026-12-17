@@ -95,7 +95,18 @@ pub use service::{spawn, WalletdHandle};
 /// presentation concern; walletd always speaks u64 units.
 pub const UNIT_NAME: &str = "units";
 
-/// The most one block may burn (midwimble's turnstile cap, re-exported): a
-/// migration moves whole legacy coins with no change, so a sweep larger than
-/// this goes out as several bundles, each in its own block.
-pub const MIGRATION_CAP: u64 = midwimble::core::turnstile::MAX_TURNSTILE_BURN_PER_BLOCK;
+pub use midwimble::core::turnstile::{
+    H_BURN_CAP_RAISE, MAX_TURNSTILE_BURN_PER_BLOCK, MAX_TURNSTILE_BURN_PER_BLOCK_V2,
+};
+
+/// The most one block may burn at `height`, in base units: midwimble's turnstile
+/// cap, 100 MDW below the raise at [`H_BURN_CAP_RAISE`] and 1,000 MDW from it
+/// until the seal.
+///
+/// A function of the height, not a constant: the cap moves under a running
+/// wallet, and a migration has to be shaped by the rule of the block that will
+/// carry it. The constant this replaced froze 100 MDW, so a coin the raise makes
+/// migratable would still have been reported as stranded.
+pub fn migration_cap(height: u64) -> u64 {
+    midwimble::core::turnstile::max_turnstile_burn_per_block(height)
+}
