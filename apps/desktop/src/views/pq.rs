@@ -9,9 +9,12 @@
 //! the sweep every legacy coin has to take, which is not a send and does not
 //! belong on the send tab twice.
 //!
-//! Two things here are not like the legacy screens. A PQ transfer has two output
-//! slots, so a payment is either the whole balance (fee included) or it is
-//! refused with a reason rather than quietly losing the change. And the
+//! Two things here are not like the legacy screens. A PQ transaction has two
+//! slots per side, so a send spends at most **two coins**, and a fee takes one
+//! of the two output slots: with `fee = 0` the second output is change back to
+//! this wallet, and with a fee above zero it is the fee coin, so no change fits.
+//! A balance spread over more than two coins therefore has a ceiling per send —
+//! the `Consolidate PQ coins` button merges coins so it rises. And the
 //! migration is one-way by construction, so the button asks first and says what
 //! it does — every eligible legacy coin, into this address, with no way back.
 //!
@@ -43,7 +46,6 @@ use midstate_walletd::names::is_name;
 
 /// The form's state lives with the view: it is scratch, not wallet state, and
 /// nothing about it survives a restart.
-#[derive(Default)]
 struct Form {
     to: String,
     /// The `mwpq1…` text a `.mds` name's holder gave us, checked against the
@@ -53,6 +55,30 @@ struct Form {
     amount: String,
     fee: String,
     confirm: bool,
+    /// `Max` was pressed and nothing has been typed since.
+    ///
+    /// The amount is then re-derived from the live balance every frame instead
+    /// of being frozen as a string: the panel polls `confirmed` every few
+    /// seconds and a scan can move it, which is what left `Send PQ` disabled
+    /// over a three-unit difference between a captured string and a fresh
+    /// balance.
+    max_mode: bool,
+}
+
+impl Default for Form {
+    fn default() -> Self {
+        Form {
+            to: String::new(),
+            address: String::new(),
+            amount: String::new(),
+            // Zero by default: a fee above zero takes the second output slot,
+            // so a send could not also return change. With a zero fee any
+            // single-transaction send can pay the change back.
+            fee: "0".to_string(),
+            confirm: false,
+            max_mode: false,
+        }
+    }
 }
 
 /// The target the form may send to: the checked one, while it is still the
@@ -204,6 +230,39 @@ fn balance_line(app: &mut App, ui: &mut Ui, prominent: bool) {
                 );
             });
         }
+        // A LACT+ transaction spends at most two coins, so a balance spread
+        // over more has a lower ceiling per send than its total. Say both, and
+        // offer the one action that raises the ceiling.
+        if b.coin_count > 2 {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "One transaction can spend at most {} \u{2014} the two largest of these \
+                         coins. Consolidate to merge them.",
+                        mdw::mdw(b.max_single_send)
+                    ))
+                    .size(11.5)
+                    .color(theme::muted()),
+                );
+                if ui
+                    .add_enabled(
+                        !app.busy,
+                        egui::Button::new(RichText::new("Consolidate PQ coins").size(11.0)),
+                    )
+                    .on_hover_text(
+                        "Merges coins two at a time \u{2014} four merges per round, no fee \u{2014} \
+                         paying the merged coins back to this address. Each round halves the coin \
+                         count, and the merged coins arrive in the next block. Press again for the \
+                         next round.",
+                    )
+                    .clicked()
+                {
+                    app.busy = true;
+                    app.error.clear();
+                    app.go(&ui.ctx().clone(), Action::PqConsolidate);
+                }
+            });
+        }
         ui.horizontal(|ui| {
             if b.pending_out > 0 {
                 ui.label(RichText::new("Pending out").color(ui.visuals().weak_text_color()));
@@ -232,7 +291,10 @@ fn balance_line(app: &mut App, ui: &mut Ui, prominent: bool) {
 }
 
 fn send_form(app: &mut App, ui: &mut Ui) {
-    let confirmed = app.pq_balance.as_ref().map(|b| b.confirmed).unwrap_or(0);
+    let (confirmed, coin_count, ceiling) = match app.pq_balance.as_ref() {
+        Some(b) => (b.confirmed, b.coin_count, b.max_single_send),
+        None => (0, 0, 0),
+    };
     let mut form = FORM.with(|f| std::mem::take(&mut *f.borrow_mut()));
     let named = is_name(form.to.trim());
     theme::panel_frame().show(ui, |ui| {
@@ -285,53 +347,91 @@ fn send_form(app: &mut App, ui: &mut Ui) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label("Amount");
-            ui.add(TextEdit::singleline(&mut form.amount).desired_width(160.0));
+            let typed = ui.add(TextEdit::singleline(&mut form.amount).desired_width(160.0));
+            if typed.changed() {
+                // Typing takes over from `Max`: the field is the user's now.
+                form.max_mode = false;
+            }
             ui.label("Fee");
             ui.add(TextEdit::singleline(&mut form.fee).desired_width(100.0));
-            let fee = parse_fee(&form.fee).unwrap_or(0);
+            let fee_parses = parse_fee(&form.fee).is_ok();
             if ui
                 .add_enabled(
-                    confirmed > 0 && !app.busy,
+                    ceiling > 0 && fee_parses && !app.busy,
                     egui::Button::new(RichText::new("Max").size(11.0)),
                 )
                 .on_hover_text(
-                    "Spends the whole balance, with the fee taken out of it: a PQ transfer has two \
-                     output slots, so it cannot leave change.",
+                    "The largest single-transaction send: your two largest coins, less the fee. \
+                     Anything above that needs the coins merged first \u{2014} press Consolidate.",
                 )
                 .clicked()
             {
-                form.amount = mdw::plain(confirmed.saturating_sub(fee));
+                form.max_mode = true;
             }
         });
-        let amount = mdw::parse_mdw(&form.amount).unwrap_or(0);
+        // `Max` tracks the live balance instead of freezing a string. The panel
+        // polls `confirmed` every few seconds, and a value captured at click
+        // time goes stale the moment a scan finds a coin \u2014 which is the
+        // three-unit mismatch that used to leave `Send PQ` disabled.
         let fee = parse_fee(&form.fee);
+        if form.max_mode {
+            match &fee {
+                Ok(fee_now) => form.amount = mdw::plain(ceiling.saturating_sub(*fee_now)),
+                Err(_) => form.max_mode = false,
+            }
+        }
+        let amount = mdw::parse_mdw(&form.amount).unwrap_or(0);
         let fee_ok = fee.is_ok();
         let fee_val = fee.clone().unwrap_or(0);
         let needed = amount.checked_add(fee_val);
-        let exact = needed == Some(confirmed) && confirmed > 0;
+        // What the wallet can build in one transaction: the payment plus the
+        // fee must fit in the two largest coins.
+        let fits = needed.is_some_and(|n| amount > 0 && n <= ceiling);
         match (&fee, needed) {
             (Err(e), _) if !e.is_empty() => {
                 ui.label(RichText::new(e).size(12.0).color(theme::amber()));
             }
-            (Ok(_), Some(n)) if n != confirmed && amount > 0 => {
-                ui.label(
-                    RichText::new(format!(
-                        "A PQ transfer must spend the whole balance: {} + fee = {}, and you hold {}. \
-                         Use Max to spend all of it.",
-                        mdw::mdw(amount),
-                        mdw::mdw(n),
-                        mdw::mdw(confirmed)
-                    ))
-                    .size(12.0)
-                    .color(theme::amber()),
-                );
+            (Ok(_), Some(n)) if amount > 0 && n > ceiling => {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "One transaction can spend at most {} \u{2014} your two largest coins. \
+                             {} plus the fee is {}.",
+                            mdw::mdw(ceiling),
+                            mdw::mdw(amount),
+                            mdw::mdw(n)
+                        ))
+                        .size(12.0)
+                        .color(theme::amber()),
+                    );
+                    if coin_count > 2
+                        && ui
+                            .add_enabled(
+                                !app.busy,
+                                egui::Button::new(RichText::new("Consolidate").size(11.0)),
+                            )
+                            .clicked()
+                    {
+                        app.busy = true;
+                        app.error.clear();
+                        app.go(&ui.ctx().clone(), Action::PqConsolidate);
+                    }
+                });
             }
             _ => {}
         }
+        if fee_val > 0 && amount > 0 && needed.is_some_and(|n| n < confirmed) {
+            theme::hint(
+                ui,
+                "A fee above 0 takes the second output slot, so a transfer that pays a fee cannot \
+                 also return change. Set the fee to 0 to get the difference back in the same \
+                 transaction.",
+            );
+        }
         theme::hint(
             ui,
-            "Fee is in MDW (0 is fine). A PQ transfer signs with the ML-DSA key and one block takes \
-             it, about a minute.",
+            "Fee is in MDW; 0 is the default, and it lets any single-transaction send pay the \
+             change back to you. A PQ transfer signs with the ML-DSA key and one block takes it.",
         );
         if named {
             match checked(&form, app.pq_target.as_ref()) {
@@ -363,7 +463,7 @@ fn send_form(app: &mut App, ui: &mut Ui) {
             ui.label(RichText::new("Amount is not an MDW number.").color(theme::red()));
         }
         ui.add_space(8.0);
-        let ready = send_ready(&form, app.pq_target.as_ref()) && exact && fee_ok && !app.busy;
+        let ready = send_ready(&form, app.pq_target.as_ref()) && fits && fee_ok && !app.busy;
         theme::right_aligned(ui, |ui| {
             let label = if app.busy { "Sending\u{2026}" } else { "Send PQ" };
             if ui.add_enabled(ready, egui::Button::new(RichText::new(label).strong())).clicked() {
@@ -626,6 +726,36 @@ mod tests {
         assert_eq!(parse_fee("0.00000001"), Ok(1));
         assert_eq!(parse_fee("1,000.5"), Ok(100_050_000_000), "a comma is a thousands separator");
         assert!(parse_fee("0.000000001").is_err(), "nine decimals");
+    }
+
+    /// The fee starts at zero, so the first send of a spread balance can pay
+    /// its change back instead of needing an exact match.
+    #[test]
+    fn the_fee_defaults_to_zero() {
+        let f = Form::default();
+        assert_eq!(parse_fee(&f.fee), Ok(0));
+        assert!(!f.max_mode, "Max starts off");
+    }
+
+    /// `Max` fills in the single-transaction ceiling, not the balance, and the
+    /// arithmetic is exact at all eight decimals.
+    #[test]
+    fn max_fills_the_ceiling_at_eight_decimals() {
+        // 437.93844743 MDW spread over 140 coins; the two largest hold 400 MDW.
+        let confirmed = 43_793_844_743u64;
+        let ceiling = 40_000_000_000u64;
+        let fee = 10_000_000u64; // 0.1 MDW
+        let max = ceiling - fee;
+        assert_eq!(mdw::plain(max), "399.9");
+        assert_eq!(mdw::parse_mdw(&mdw::plain(max)), Ok(max), "exact round trip");
+        assert!(ceiling < confirmed, "a spread balance has a lower ceiling");
+
+        // The regression that disabled `Send PQ`: a 7-decimal string is three
+        // base units short of the same number.
+        let short = 43_783_844_740u64;
+        assert_eq!(mdw::plain(short), "437.8384474");
+        assert_eq!(confirmed - fee - short, 3);
+        assert_ne!(mdw::parse_mdw(&mdw::plain(short)), Ok(confirmed - fee));
     }
 
     /// The preview keeps both ends of a 6,287-character address and never

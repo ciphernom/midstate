@@ -949,6 +949,25 @@ impl App {
                 self.go(ctx, Action::LoadPqBalance);
                 self.go(ctx, Action::LoadMwbAccount);
             }
+            Msg::PqConsolidated(r) => {
+                self.busy = false;
+                // A round is four merges at most, and each is `2-in / 1-out`, so
+                // a balance spread over N coins halves per round. Say what went
+                // out and how many coins are left to merge, not just "accepted":
+                // the point of the button is the shape of the balance after it.
+                self.pq_notice = if r.txs.is_empty() {
+                    "Nothing to consolidate.".to_string()
+                } else {
+                    format!(
+                        "Consolidating {} in {} merge(s): the coins are merged two at a time and \
+                         the merged coins arrive in the next block. {} coin(s) still to merge.",
+                        crate::views::mdw::mdw(r.merged),
+                        r.txs.len(),
+                        r.remaining
+                    )
+                };
+                self.go(ctx, Action::LoadPqBalance);
+            }
             Msg::Coins(mut c) => {
                 c.sort_by(|a, b| b.value.cmp(&a.value));
                 self.coins = c;

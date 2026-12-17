@@ -178,6 +178,14 @@ pub struct PqEventRecord {
     /// Our output's outpoint, for an entry that created one.
     #[serde(default)]
     pub outpoint: [u8; 32],
+    /// The PQ coins this entry spends, by outpoint.
+    ///
+    /// Kept for a pending entry so the wallet knows which coins a transaction
+    /// already in the pool has claimed: a second spend of the same outpoint is
+    /// refused by the node, and offering those coins again would build a
+    /// transaction that cannot be admitted. Empty for a scan-found entry.
+    #[serde(default)]
+    pub spends: Vec<[u8; 32]>,
     /// "pending" | "confirmed" | "failed".
     #[serde(default)]
     pub status: String,

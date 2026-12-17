@@ -21,6 +21,9 @@ pub enum Action {
     /// records commit to one (checked against the address text a payer has).
     PqResolve { to: String, address: String },
     PqMigrate,
+    /// Merge this wallet's PQ coins pairwise so one transaction can spend more
+    /// than two of them.
+    PqConsolidate,
     LoadCoins,
     LoadAddresses,
     LoadHistory,
@@ -190,6 +193,8 @@ pub enum Msg {
     /// The legacy sweep was accepted.
     /// A migration went out, in as many bundles as a block's burn cap needed.
     PqMigrated(midstate_walletd::MigrationReport),
+    /// A consolidation round was accepted: the merge ids and what they move.
+    PqConsolidated(midstate_walletd::api::ConsolidationReport),
     Coins(Vec<CoinView>),
     Addresses(Vec<AddressInfo>),
     History(Vec<HistoryView>),
@@ -475,6 +480,9 @@ fn perform(
             }
             Action::PqResolve { to, address } => run!("pq resolve", h.pq_resolve(to, address), Msg::PqTarget),
             Action::PqMigrate => run!("migrate to PQ", h.pq_migrate(), Msg::PqMigrated),
+            Action::PqConsolidate => {
+                run!("consolidate PQ", h.pq_consolidate(), Msg::PqConsolidated)
+            }
             Action::LoadCoins => run!("coins", h.coins(), Msg::Coins),
             Action::LoadAddresses => run!("addresses", h.addresses(), Msg::Addresses),
             Action::LoadNames => run!("names", h.names(), Msg::Names),
@@ -866,6 +874,10 @@ mod tests {
         assert!(
             Action::PqResolve { to: "nick.mds".into(), address: String::new() }.read_copy().is_none(),
             "two names checked in a row must not collapse into one answer"
+        );
+        assert!(
+            Action::PqConsolidate.read_copy().is_none(),
+            "a consolidation spends coins: it is never merged"
         );
     }
 }

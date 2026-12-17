@@ -265,15 +265,251 @@ pub fn confirmed(coins: Vec<PqCoin>, set: &LactUtxoSet) -> Vec<PqCoin> {
         .collect()
 }
 
-/// Builds a PQ transfer paying `to`.
+/// How many coins one LACT+ transaction may spend.
+///
+/// Mirrors midwimble's `core::lact::tx::MAX_TX_INPUTS`, which is
+/// `header::MAX_ADDITIONS`: two slots per side. A wallet holding more has to
+/// merge coins ([`consolidation_pairs`]) or send over several transactions —
+/// there is no shape that carries three inputs.
+pub const MAX_TX_COINS: usize = 2;
+
+/// How many merge transactions one consolidation round submits.
+///
+/// Each 2-in/1-out merge is 95,321 bytes, so four are 381,284 — inside
+/// midwimble's 400,000-byte block budget *and* its four-transaction limit
+/// (`MAX_LACT_TXS_PER_BLOCK`). A round is therefore shaped to fit one block
+/// without crowding it out of PQ capacity.
+pub const CONSOLIDATE_TXS_PER_BATCH: usize = 4;
+
+/// The most one transaction can move out of `coins`: its two largest.
+///
+/// This is the single-transaction ceiling a send has to respect, fee included.
+/// It is below [`balance`] whenever the value is spread over more than two
+/// coins, which is why the Desktop shows both figures and offers Consolidate.
+pub fn max_single_send(coins: &[&PqCoin]) -> u64 {
+    let mut values: Vec<u64> = coins.iter().map(|c| c.value).collect();
+    values.sort_unstable_by(|a, b| b.cmp(a));
+    values
+        .iter()
+        .take(MAX_TX_COINS)
+        .fold(0u64, |acc, v| acc.saturating_add(*v))
+}
+
+/// The coins that can be spent right now: the chain still holds them, and no
+/// pending transaction of ours has claimed them.
+///
+/// `pinned` is [`PqState::pinned`]. A coin a pending send or consolidation
+/// already spends is not available: midwimble's pool refuses a second spend of
+/// the same outpoint (`check_unspent_and_bound` reads the confirmed set), so
+/// offering it again would build a transaction that cannot be admitted.
+pub fn available<'a>(
+    coins: &'a [PqCoin],
+    set: &LactUtxoSet,
+    pinned: &[[u8; 32]],
+) -> Vec<&'a PqCoin> {
+    coins
+        .iter()
+        .filter(|c| set.iter().any(|(outpoint, _)| *outpoint == c.outpoint))
+        .filter(|c| !pinned.contains(&c.outpoint))
+        .collect()
+}
+
+/// A chosen spend: which coins, what they are worth, and what comes back.
+///
+/// `Debug` is not derived: [`PqCoin`] holds an `Opening`, which zeroizes on
+/// drop and deliberately cannot be cloned or printed.
+#[derive(Clone)]
+pub struct Plan<'a> {
+    /// One or two coins, in the order the transaction will spend them.
+    pub coins: Vec<&'a PqCoin>,
+    /// What the recipient is paid.
+    pub amount: u64,
+    /// What the miner is paid.
+    pub fee: u64,
+    /// What returns to this wallet; `0` means no change output.
+    pub change: u64,
+}
+
+impl Plan<'_> {
+    /// What the inputs total.
+    pub fn spent(&self) -> u64 {
+        self.coins.iter().map(|c| c.value).sum()
+    }
+
+    /// How many outputs the transaction carries: payment, change, fee coin.
+    pub fn outputs(&self) -> usize {
+        1 + usize::from(self.change > 0) + usize::from(self.fee > 0)
+    }
+}
+
+/// Chooses the coins for `need`, the way midwimble's `LactWallet::select` does.
 ///
 /// # Postconditions
-/// - `Ok(tx)` for a transaction that spends exactly `coins`, pays `amount` to
-///   `to` and leaves `fee` to the miner: the two-output shape means the fee and
-///   the payment must account for the input total exactly.
-/// - `Err` if the coins do not cover `amount + fee`, or if the shape would need a
-///   third output (a fee *and* change: return the coins to yourself in a second
-///   transaction instead of losing one of them).
+/// - With `fee == 0`: the smallest single coin worth at least `need`, else the
+///   cheapest pair that covers it. Anything over `need` is change, which the
+///   caller pays back to the wallet's own address.
+/// - With a fee: only an **exact** match, because a fee is a public output and
+///   a fee-paying transfer has one slot for the payment and one for the fee
+///   coin — there is no third slot for change.
+/// - `None` when no shape fits; [`plan`] turns that into the reason.
+pub fn select<'a>(coins: &[&'a PqCoin], need: u64, fee: u64) -> Option<Vec<&'a PqCoin>> {
+    let mut sorted: Vec<&PqCoin> = coins.to_vec();
+    sorted.sort_by_key(|c| (c.value, c.outpoint));
+
+    if fee == 0 {
+        if let Some(one) = sorted.iter().find(|c| c.value >= need) {
+            return Some(vec![*one]);
+        }
+    } else if let Some(one) = sorted.iter().find(|c| c.value == need) {
+        return Some(vec![*one]);
+    }
+
+    // The cheapest pair that works. `sorted` is ascending, so the first pair
+    // (walking the smaller coin outward) that covers `need` is the cheapest by
+    // its larger member; a strict `<` keeps the first found.
+    let mut best: Option<(u64, usize, usize)> = None;
+    for i in 0..sorted.len() {
+        for j in (i + 1)..sorted.len() {
+            let Some(sum) = sorted[i].value.checked_add(sorted[j].value) else {
+                continue;
+            };
+            let fits = if fee == 0 { sum >= need } else { sum == need };
+            if fits && best.is_none_or(|(b, _, _)| sum < b) {
+                best = Some((sum, i, j));
+            }
+        }
+    }
+    best.map(|(_, i, j)| vec![sorted[i], sorted[j]])
+}
+
+/// Plans a transfer: which coins, what the payment and fee are, and the change.
+///
+/// # Postconditions
+/// - `Ok(plan)` whose `change` is `spent() - amount - fee`, and whose shape is
+///   at most two inputs and two outputs.
+/// - `Err` with the reason and the number that fixes it when no shape fits:
+///   the payment is over one transaction's ceiling ([`max_single_send`]), or a
+///   fee would need a third output for change.
+pub fn plan<'a>(coins: &[&'a PqCoin], amount: u64, fee: u64) -> Result<Plan<'a>> {
+    if amount == 0 {
+        bail!("a PQ payment needs an amount above zero");
+    }
+    let need = amount
+        .checked_add(fee)
+        .ok_or_else(|| anyhow!("amount plus fee overflows"))?;
+    if coins.is_empty() {
+        bail!("no PQ coins to spend: migrate legacy MDW first, or wait for a block to confirm one");
+    }
+    let ceiling = max_single_send(coins);
+    if need > ceiling {
+        bail!(
+            "{} plus a {} fee is {}, and one PQ transaction can spend at most {} — the two \
+             largest of your {} coin(s). Your coins are spread over more than two, so consolidate \
+             them first, then send.",
+            midwimble::core::types::format_amount(amount),
+            midwimble::core::types::format_amount(fee),
+            midwimble::core::types::format_amount(need),
+            midwimble::core::types::format_amount(ceiling),
+            coins.len()
+        );
+    }
+    let chosen = select(coins, need, fee).ok_or_else(|| {
+        // `fee == 0` always finds a pair when `need <= ceiling`, so this is the
+        // fee-and-change case: the slots are the payment and the fee coin.
+        anyhow!(
+            "a PQ transfer with a fee has two output slots — the payment and the fee coin — so it \
+             cannot also return change. {} plus a {} fee is {}, and no coin or pair of yours \
+             totals exactly that. Set the fee to 0: the change then comes back to you in the same \
+             transaction.",
+            midwimble::core::types::format_amount(amount),
+            midwimble::core::types::format_amount(fee),
+            midwimble::core::types::format_amount(need)
+        )
+    })?;
+    let spent: u64 = chosen
+        .iter()
+        .try_fold(0u64, |acc, c| acc.checked_add(c.value))
+        .ok_or_else(|| anyhow!("input total overflows"))?;
+    let change = spent - need;
+    let planned = Plan {
+        coins: chosen,
+        amount,
+        fee,
+        change,
+    };
+    if planned.outputs() > 2 {
+        // Structurally impossible: a fee with change is refused by `select`.
+        bail!("a PQ transfer would need {} output slots", planned.outputs());
+    }
+    Ok(planned)
+}
+
+/// Builds, signs and verifies the transaction a [`Plan`] describes.
+///
+/// # Postconditions
+/// - One payment output of `plan.amount` to `to`, one change output of
+///   `plan.change` to this wallet's own address when it is nonzero, and the
+///   fee coin `LactTx::transfer` adds for a nonzero fee.
+/// - Every input is signed by this wallet's spend key, and `verify` accepts the
+///   result before it is handed to the node.
+pub fn transfer_planned(
+    identity: &PqIdentity,
+    plan: &Plan<'_>,
+    to: &PqAddress,
+    rng: &mut impl RngCore,
+) -> Result<LactTx> {
+    let ctx = context();
+    let spend_pk = identity.spend_pk();
+    let spends: Vec<SpendRef<'_>> = plan
+        .coins
+        .iter()
+        .map(|c| SpendRef {
+            outpoint: c.outpoint,
+            u: &c.commitment,
+            value: c.value,
+            mask: &c.opening.mask,
+            spend_pk: &spend_pk,
+        })
+        .collect();
+    let (pay_coin, pay_opening) =
+        Coin::create(&ctx, plan.amount, rng).map_err(|e| anyhow!("coin: {e}"))?;
+    // A fresh blinding and a fresh ML-KEM encapsulation per output: change paid
+    // to our own address is a new coin, not a re-used one.
+    let change = if plan.change > 0 {
+        let (coin, opening) =
+            Coin::create(&ctx, plan.change, rng).map_err(|e| anyhow!("change coin: {e}"))?;
+        Some((coin, opening))
+    } else {
+        None
+    };
+    let own = identity.address();
+    let mut pays: Vec<PayRef<'_>> = vec![PayRef {
+        coin: &pay_coin,
+        opening: &pay_opening,
+        to,
+    }];
+    if let Some((coin, opening)) = &change {
+        pays.push(PayRef {
+            coin,
+            opening,
+            to: &own,
+        });
+    }
+    let mut tx = LactTx::transfer(&ctx, &spends, &pays, plan.fee, rng)
+        .map_err(|e| anyhow!("transfer: {e}"))?;
+    tx.sign(&identity.spend_key())
+        .map_err(|e| anyhow!("signing the transfer: {e}"))?;
+    tx.verify(&ctx)
+        .map_err(|e| anyhow!("the transfer does not verify: {e}"))?;
+    Ok(tx)
+}
+
+/// Builds a transfer paying `to`, choosing the coins and paying change.
+///
+/// # Postconditions
+/// - The same as [`transfer_planned`] over [`plan`]'s choice from `coins`.
+/// - `Err` if no single-transaction shape fits; the message says which number
+///   does not fit and what to do about it.
 pub fn transfer(
     identity: &PqIdentity,
     coins: &[PqCoin],
@@ -288,9 +524,6 @@ pub fn transfer(
 
 /// [`transfer`] over borrowed coins, for a caller whose coins live in a state it
 /// does not want to move out of.
-///
-/// # Postconditions
-/// - The same as [`transfer`].
 pub fn transfer_refs(
     identity: &PqIdentity,
     coins: &[&PqCoin],
@@ -299,25 +532,50 @@ pub fn transfer_refs(
     fee: u64,
     rng: &mut impl RngCore,
 ) -> Result<LactTx> {
-    if coins.is_empty() {
-        bail!("no PQ coins to spend");
+    let planned = plan(coins, amount, fee)?;
+    transfer_planned(identity, &planned, to, rng)
+}
+
+/// Pairs coins for a consolidation round, smallest first.
+///
+/// # Postconditions
+/// - At most [`CONSOLIDATE_TXS_PER_BATCH`] pairs of exactly two coins each; an
+///   odd coin out is left for the next round.
+/// - Deterministic in `(value, outpoint)`, so two clicks without a block in
+///   between pick the same coins — and the second finds them pinned (see
+///   [`available`]) rather than building a conflicting spend.
+pub fn consolidation_pairs<'a>(coins: &[&'a PqCoin]) -> Vec<Vec<&'a PqCoin>> {
+    let mut sorted: Vec<&PqCoin> = coins.to_vec();
+    sorted.sort_by_key(|c| (c.value, c.outpoint));
+    sorted
+        .chunks(2)
+        .filter(|pair| pair.len() == 2)
+        .take(CONSOLIDATE_TXS_PER_BATCH)
+        .map(|pair| pair.to_vec())
+        .collect()
+}
+
+/// Merges `pair` into one coin of its total, paid to this wallet at `fee = 0`.
+///
+/// A 2-in/1-out transfer: 95,321 bytes, one output slot used, so no fee can be
+/// paid in the same transaction. The merged coin arrives in the block that
+/// takes it and is then spendable like any other.
+///
+/// # Postconditions
+/// - `Ok(tx)` with exactly two inputs and one output to this wallet's address,
+///   signed and verified.
+/// - `Err` if `pair` is not two coins, or the transfer does not build.
+pub fn merge(identity: &PqIdentity, pair: &[&PqCoin], rng: &mut impl RngCore) -> Result<LactTx> {
+    if pair.len() != 2 {
+        bail!("a merge joins exactly two coins, not {}", pair.len());
     }
-    let ctx = context();
-    let total: u64 = coins
+    let total = pair
         .iter()
         .try_fold(0u64, |acc, c| acc.checked_add(c.value))
-        .ok_or_else(|| anyhow!("input total overflows"))?;
-    let needed = amount
-        .checked_add(fee)
-        .ok_or_else(|| anyhow!("amount plus fee overflows"))?;
-    if total != needed {
-        bail!(
-            "coins total {total}, but the payment and fee come to {needed}: \
-             a PQ transfer has two output slots, so it must balance exactly"
-        );
-    }
+        .ok_or_else(|| anyhow!("merge total overflows"))?;
+    let ctx = context();
     let spend_pk = identity.spend_pk();
-    let spends: Vec<SpendRef<'_>> = coins
+    let spends: Vec<SpendRef<'_>> = pair
         .iter()
         .map(|c| SpendRef {
             outpoint: c.outpoint,
@@ -327,19 +585,22 @@ pub fn transfer_refs(
             spend_pk: &spend_pk,
         })
         .collect();
-    let (coin, opening) = Coin::create(&ctx, amount, rng).map_err(|e| anyhow!("coin: {e}"))?;
+    let (coin, opening) = Coin::create(&ctx, total, rng).map_err(|e| anyhow!("coin: {e}"))?;
+    let own = identity.address();
     let pays = [PayRef {
         coin: &coin,
         opening: &opening,
-        to,
+        to: &own,
     }];
     let mut tx =
-        LactTx::transfer(&ctx, &spends, &pays, fee, rng).map_err(|e| anyhow!("transfer: {e}"))?;
-    // Every input is signed by the key the coin's output committed to; an
-    // unsigned input is refused by `verify`, which is what makes the signature a
-    // second factor rather than decoration.
+        LactTx::transfer(&ctx, &spends, &pays, 0, rng).map_err(|e| anyhow!("merge: {e}"))?;
     tx.sign(&identity.spend_key())
-        .map_err(|e| anyhow!("signing the transfer: {e}"))?;
+        .map_err(|e| anyhow!("signing the merge: {e}"))?;
+    tx.verify(&ctx)
+        .map_err(|e| anyhow!("the merge does not verify: {e}"))?;
+    if tx.outputs.len() != 1 {
+        bail!("a merge writes one output, not {}", tx.outputs.len());
+    }
     Ok(tx)
 }
 
@@ -537,6 +798,10 @@ pub enum PqKind {
     Received,
     /// A PQ transfer we sent.
     Sent,
+    /// A transfer we made to ourselves: a consolidation, or the change half of
+    /// a send. Internal — it moves no value in or out, so it is not shown as a
+    /// payment in the history and does not count as income.
+    Consolidated,
 }
 
 impl PqKind {
@@ -546,6 +811,7 @@ impl PqKind {
             PqKind::Migrated => "migrated",
             PqKind::Received => "received",
             PqKind::Sent => "sent",
+            PqKind::Consolidated => "consolidated",
         }
     }
 
@@ -555,13 +821,16 @@ impl PqKind {
             "migrated" => Some(PqKind::Migrated),
             "received" => Some(PqKind::Received),
             "sent" => Some(PqKind::Sent),
+            "consolidated" => Some(PqKind::Consolidated),
             _ => None,
         }
     }
 
-    /// Whether the entry brought value in, as the history filters ask.
+    /// Whether the entry brought new value in, as the history filters ask.
+    ///
+    /// A consolidation is neither: it re-arranges value the wallet already had.
     pub fn incoming(self) -> bool {
-        !matches!(self, PqKind::Sent)
+        matches!(self, PqKind::Mined | PqKind::Migrated | PqKind::Received)
     }
 
     /// The kind a ledger transaction is, when its output opened to us.
@@ -624,12 +893,24 @@ pub struct PqEvent {
     pub to: String,
     /// Our output's outpoint, for an entry that created one.
     pub outpoint: [u8; 32],
+    /// The coins a pending entry spends. Empty for an entry the scan found.
+    pub spends: Vec<[u8; 32]>,
     pub status: PqStatus,
 }
 
 impl PqEvent {
     /// A send this wallet submitted: pending until a block holds it.
-    pub fn pending_send(id: [u8; 32], amount: u64, fee: u64, to: String, time: u64) -> Self {
+    ///
+    /// `spends` is the outpoint of every input, so a second send cannot offer a
+    /// coin the pool has already claimed.
+    pub fn pending_send(
+        id: [u8; 32],
+        amount: u64,
+        fee: u64,
+        to: String,
+        spends: Vec<[u8; 32]>,
+        time: u64,
+    ) -> Self {
         PqEvent {
             id,
             kind: PqKind::Sent,
@@ -639,6 +920,30 @@ impl PqEvent {
             time,
             to,
             outpoint: [0u8; 32],
+            spends,
+            status: PqStatus::Pending,
+        }
+    }
+
+    /// A consolidation this wallet submitted: a self-transfer that merges two
+    /// coins into one. Internal, so it is tracked for its inputs and settlement
+    /// but not shown as a payment.
+    pub fn pending_consolidation(
+        id: [u8; 32],
+        amount: u64,
+        spends: Vec<[u8; 32]>,
+        time: u64,
+    ) -> Self {
+        PqEvent {
+            id,
+            kind: PqKind::Consolidated,
+            amount,
+            fee: 0,
+            height: 0,
+            time,
+            to: String::new(),
+            outpoint: [0u8; 32],
+            spends,
             status: PqStatus::Pending,
         }
     }
@@ -654,6 +959,7 @@ impl PqEvent {
             time,
             to: String::new(),
             outpoint: [0u8; 32],
+            spends: Vec::new(),
             status: PqStatus::Pending,
         }
     }
@@ -669,6 +975,7 @@ impl PqEvent {
             time,
             to: String::new(),
             outpoint: coin.outpoint,
+            spends: Vec::new(),
             status: PqStatus::Confirmed,
         }
     }
@@ -696,6 +1003,7 @@ impl PqEvent {
             time: r.time,
             to: r.to.clone(),
             outpoint: r.outpoint,
+            spends: r.spends.clone(),
             status,
         })
     }
@@ -710,6 +1018,7 @@ impl PqEvent {
             time: self.time,
             to: self.to.clone(),
             outpoint: self.outpoint,
+            spends: self.spends.clone(),
             status: self.status.as_str().into(),
         }
     }
@@ -830,14 +1139,25 @@ impl PqState {
             .sum()
     }
 
-    /// The coins a payment of `amount + fee` could be built from.
-    pub fn covering(&self, amount: u64, fee: u64) -> Option<Vec<&PqCoin>> {
-        let needed = amount.checked_add(fee)?;
-        let total: u64 = self.coins.iter().map(|c| c.value).sum();
-        if total < needed {
-            return None;
+    /// The outpoints a pending transaction of ours has already claimed.
+    ///
+    /// A send or a consolidation that is still in the pool has spent its inputs
+    /// as far as the wallet is concerned: offering them again would build a
+    /// transaction the node refuses (`check_unspent_and_bound` reads the
+    /// confirmed set). [`available`] subtracts these from the spendable coins.
+    pub fn pinned(&self) -> Vec<[u8; 32]> {
+        let mut out: Vec<[u8; 32]> = Vec::new();
+        for event in self.events.iter().filter(|e| {
+            e.status == PqStatus::Pending
+                && matches!(e.kind, PqKind::Sent | PqKind::Consolidated)
+        }) {
+            for outpoint in &event.spends {
+                if !out.contains(outpoint) {
+                    out.push(*outpoint);
+                }
+            }
         }
-        Some(self.coins.iter().collect())
+        out
     }
 
     /// Adds a history entry and keeps the list bounded.
@@ -1027,6 +1347,22 @@ where
         let Some(block) = block else { continue };
         let height = from + offset as u64;
         let time = block.batch.timestamp;
+        // Which of this block's transfers spend coins we already own. Such a
+        // transaction paying one of our outputs is a self-transfer — a
+        // consolidation, or the change half of a send whose pending entry was
+        // lost — and calling it "received" would invent a payment that never
+        // happened.
+        let ours: std::collections::HashSet<[u8; 32]> =
+            state.coins.iter().map(|c| c.outpoint).collect();
+        let self_transfer: std::collections::HashSet<[u8; 32]> = block
+            .txs
+            .iter()
+            .filter(|tx| {
+                tx.kind == LactKind::Transfer
+                    && tx.inputs.iter().any(|i| ours.contains(&i.outpoint))
+            })
+            .filter_map(|tx| tx.id().ok())
+            .collect();
         for scanned in scan_batch_detailed(identity, &block, height)? {
             let coin = scanned.coin;
             // A pending entry of ours that this transaction settles takes the
@@ -1050,7 +1386,11 @@ where
             // across a reorg, and the outpoint is what makes the entry unique.
             let recorded = state.events.iter().any(|e| e.outpoint == coin.outpoint);
             if !recorded && !settled_pending {
-                let kind = PqKind::of_tx(scanned.kind);
+                let kind = if self_transfer.contains(&scanned.tx) {
+                    PqKind::Consolidated
+                } else {
+                    PqKind::of_tx(scanned.kind)
+                };
                 let event = PqEvent::found(scanned.tx, kind, &coin, time);
                 state.record(event);
             }
@@ -1338,8 +1678,254 @@ mod tests {
         .expect("transfer");
         out.sign(&me.spend_key()).expect("sign");
         out.verify(&ctx).expect("the transfer verifies");
-        // And `transfer()` refuses a shape that would not balance.
-        assert!(transfer(&me, &coins, &stranger.address(), 100, 0, &mut rng).is_err());
+        // And a payment below the coin's value is no longer refused: the rest
+        // comes back as change, in the same transaction.
+        let partial = transfer(&me, &coins, &stranger.address(), 100, 0, &mut rng)
+            .expect("a partial send with change");
+        partial.verify(&context()).expect("the partial send verifies");
+        assert_eq!(partial.outputs.len(), 2, "payment and change");
+    }
+
+    /// `n` coins paid to this wallet, one coinbase each, so their outpoints
+    /// differ and the scan finds them the way it finds mined rewards.
+    fn owned(me: &PqIdentity, values: &[u64], rng: &mut TestRng) -> Vec<PqCoin> {
+        let ctx = context();
+        let address = me.address();
+        let mut out = Vec::with_capacity(values.len());
+        for value in values {
+            let (coin, opening) = Coin::create(&ctx, *value, rng).expect("coin");
+            let tx = LactTx::coinbase(
+                &ctx,
+                *value,
+                &PayRef {
+                    coin: &coin,
+                    opening: &opening,
+                    to: &address,
+                },
+                rng,
+            )
+            .expect("coinbase");
+            let batch = LactBatch {
+                batch: Batch::genesis().clone(),
+                txs: vec![tx],
+            };
+            let mut found = scan_batch(me, &batch, 1).expect("scan");
+            assert_eq!(found.len(), 1, "the reward is ours");
+            out.push(found.remove(0));
+        }
+        out
+    }
+
+    /// The UTXO set a scan would leave: one entry per coin, keyed by outpoint.
+    fn holding(me: &PqIdentity, coins: &[PqCoin]) -> LactUtxoSet {
+        use midwimble::core::lact::ledger::LactUtxo;
+        let mut set = LactUtxoSet::new(context());
+        for c in coins {
+            set.insert(
+                c.outpoint,
+                LactUtxo::new(c.commitment.clone(), me.spend_pk()).expect("utxo"),
+            );
+        }
+        set
+    }
+
+    /// A payment smaller than the balance takes at most two coins and pays the
+    /// difference back to this wallet — the shape the wallet used to refuse.
+    #[test]
+    fn a_partial_send_takes_two_coins_and_pays_change() {
+        let mut rng = TestRng { state: 9_110 };
+        let me = PqIdentity::from_wallet_seed(&wallet_seed());
+        let stranger = PqIdentity::from_wallet_seed(&[3u8; 32]);
+        let coins = owned(&me, &[400_000, 300_000, 200_000, 100_000], &mut rng);
+        let refs: Vec<&PqCoin> = coins.iter().collect();
+
+        // The smallest single coin that covers the payment: 200,000, with the
+        // remaining 80,000 as change.
+        let one = plan(&refs, 120_000, 0).expect("a plan from one coin");
+        assert_eq!(one.coins.len(), 1);
+        assert_eq!(one.spent(), 200_000);
+        assert_eq!(one.change, 80_000);
+        assert_eq!(one.outputs(), 2, "payment and change");
+
+        // Above every single coin, the cheapest covering pair: 300,000 + 400,000.
+        let two = plan(&refs, 650_000, 0).expect("a plan from two coins");
+        assert_eq!(two.coins.len(), 2);
+        assert_eq!(two.spent(), 700_000);
+        assert_eq!(two.change, 50_000);
+
+        let tx = transfer_planned(&me, &two, &stranger.address(), &mut rng).expect("build");
+        tx.verify(&context()).expect("verifies");
+        assert_eq!(tx.inputs.len(), 2);
+        assert_eq!(tx.outputs.len(), 2);
+        assert!(tx.wire_len() <= 150_611, "{} bytes", tx.wire_len());
+
+        // The change output is ours and the payment is the stranger's: one
+        // output each, from the same transaction.
+        let batch = LactBatch {
+            batch: Batch::genesis().clone(),
+            txs: vec![tx],
+        };
+        let mine = scan_batch(&me, &batch, 2).expect("our scan");
+        assert_eq!(mine.len(), 1, "only the change is ours");
+        assert_eq!(mine[0].value, 50_000);
+        let theirs = scan_batch(&stranger, &batch, 2).expect("their scan");
+        assert_eq!(theirs.len(), 1, "the payment is theirs");
+        assert_eq!(theirs[0].value, 650_000);
+    }
+
+    /// A payment over the two largest coins is refused with the exact
+    /// single-transaction ceiling, before anything is built with more inputs
+    /// than the shape allows.
+    #[test]
+    fn a_payment_over_the_two_largest_coins_names_the_ceiling() {
+        let mut rng = TestRng { state: 9_111 };
+        let me = PqIdentity::from_wallet_seed(&wallet_seed());
+        let values = [900u64, 800, 700, 600, 500, 400, 300, 200, 100, 50];
+        let coins = owned(&me, &values, &mut rng);
+        let refs: Vec<&PqCoin> = coins.iter().collect();
+
+        let ceiling = max_single_send(&refs);
+        let balance: u64 = values.iter().sum();
+        assert_eq!(ceiling, 1_700, "the two largest");
+        assert!(ceiling < balance, "the balance is {balance}, larger than one send");
+
+        let err = plan(&refs, 1_701, 0)
+            .err()
+            .expect("over the ceiling")
+            .to_string();
+        assert!(
+            err.contains(&midwimble::core::types::format_amount(ceiling)),
+            "it names the ceiling: {err}"
+        );
+        assert!(
+            err.contains(&midwimble::core::types::format_amount(1_701)),
+            "it names the payment: {err}"
+        );
+        assert!(err.contains("10 coin(s)"), "it names the count: {err}");
+        assert!(err.contains("consolidate"), "it names the way out: {err}");
+        assert!(
+            !err.contains("too many inputs"),
+            "the shape is refused before the builder sees it: {err}"
+        );
+    }
+
+    /// A fee is a public output, so a fee-paying transfer cannot also pay
+    /// change: an exact match is required, and the refusal says why.
+    #[test]
+    fn a_fee_with_change_is_refused_with_the_reason() {
+        let mut rng = TestRng { state: 9_113 };
+        let me = PqIdentity::from_wallet_seed(&wallet_seed());
+        let coins = owned(&me, &[400_000, 300_000], &mut rng);
+        let refs: Vec<&PqCoin> = coins.iter().collect();
+
+        // 100,000 + 1,000 is not a coin or a pair: change would be needed.
+        let err = plan(&refs, 100_000, 1_000)
+            .err()
+            .expect("a fee and change together")
+            .to_string();
+        assert!(err.contains("cannot also return change"), "{err}");
+        assert!(err.contains("fee to 0"), "it names the fix: {err}");
+
+        // An exact coin with a fee is one transaction: payment + fee coin.
+        let exact = plan(&refs, 299_000, 1_000).expect("an exact spend");
+        assert_eq!(exact.coins.len(), 1);
+        assert_eq!(exact.change, 0);
+        assert_eq!(exact.outputs(), 2, "payment and fee");
+    }
+
+    /// Consolidation pairs live coins into 2-in/1-out merges, four to a round,
+    /// and leaves the rest for the next one.
+    #[test]
+    fn consolidation_merges_two_coins_at_a_time_and_caps_the_round() {
+        let mut rng = TestRng { state: 9_112 };
+        let me = PqIdentity::from_wallet_seed(&wallet_seed());
+        let coins = owned(&me, &[100, 200, 300, 400, 500, 600, 700, 800, 900, 1_000], &mut rng);
+        let refs: Vec<&PqCoin> = coins.iter().collect();
+
+        let pairs = consolidation_pairs(&refs);
+        assert_eq!(pairs.len(), CONSOLIDATE_TXS_PER_BATCH);
+        assert_eq!(pairs.len(), 4, "a round is four transactions");
+        assert_eq!(pairs[0][0].value, 100, "smallest first");
+        assert_eq!(pairs[0][1].value, 200);
+        assert_eq!(pairs[3][0].value, 700);
+        assert_eq!(pairs[3][1].value, 800);
+        // Every coin is paired once, and the two left over wait.
+        let paired: usize = pairs.iter().map(|p| p.len()).sum();
+        assert_eq!(paired, 8);
+        assert_eq!(paired % 2, 0);
+
+        for pair in &pairs {
+            let tx = merge(&me, pair, &mut rng).expect("merge");
+            tx.verify(&context()).expect("verifies");
+            assert_eq!(tx.inputs.len(), 2);
+            assert_eq!(tx.outputs.len(), 1, "one merged coin, no fee coin");
+            assert_eq!(tx.fee, 0);
+            assert_eq!(tx.wire_len(), 95_321, "the 2-in/1-out size");
+            let batch = LactBatch {
+                batch: Batch::genesis().clone(),
+                txs: vec![tx],
+            };
+            let found = scan_batch(&me, &batch, 3).expect("scan");
+            assert_eq!(found.len(), 1, "the merged coin is ours");
+            assert_eq!(found[0].value, pair[0].value + pair[1].value);
+        }
+    }
+
+    /// A pending transaction's inputs are not offered again, and the single-
+    /// transaction ceiling counts only the coins that are left.
+    #[test]
+    fn pending_spends_pin_their_coins_and_lower_the_ceiling() {
+        let mut rng = TestRng { state: 9_114 };
+        let me = PqIdentity::from_wallet_seed(&wallet_seed());
+        let mut state = PqState {
+            coins: owned(&me, &[500_000, 400_000, 300_000], &mut rng),
+            ..PqState::default()
+        };
+        let set = holding(&me, &state.coins);
+        assert_eq!(available(&state.coins, &set, &state.pinned()).len(), 3);
+
+        // A pending send spends the two largest: 900,000 is now claimed.
+        let spends: Vec<[u8; 32]> = vec![state.coins[0].outpoint, state.coins[1].outpoint];
+        state.record(PqEvent::pending_send(
+            [7u8; 32],
+            890_000,
+            10_000,
+            "mwpq1stranger".into(),
+            spends,
+            0,
+        ));
+        let pinned = state.pinned();
+        assert_eq!(pinned.len(), 2);
+        let free = available(&state.coins, &set, &pinned);
+        assert_eq!(free.len(), 1, "only the unclaimed coin is available");
+        assert_eq!(free[0].value, 300_000);
+        assert_eq!(max_single_send(&free), 300_000);
+
+        // Once it is mined the entry stops pinning, and the coin is gone from
+        // the set anyway; a confirmed entry pins nothing.
+        for event in state.events.iter_mut() {
+            event.status = PqStatus::Confirmed;
+        }
+        assert!(state.pinned().is_empty());
+    }
+
+    /// The `Max` arithmetic is integer, at all eight decimals: 437.93844743
+    /// less a 0.1 fee is 437.83844743, never a rounded 7-decimal string.
+    #[test]
+    fn max_at_eight_decimals_is_exact() {
+        let confirmed = 43_793_844_743u64; // 437.93844743 MDW
+        let fee = 10_000_000u64; // 0.1 MDW
+        let max = confirmed - fee;
+        assert_eq!(
+            midwimble::core::types::format_amount(max),
+            "437.83844743",
+            "eight decimals, exact"
+        );
+        // The string the old round-trip produced was three units short; that is
+        // the mismatch that left `Send PQ` disabled.
+        let short = 43_783_844_740u64;
+        assert_eq!(midwimble::core::types::format_amount(short), "437.83844740");
+        assert_eq!(max - short, 3);
     }
 
     /// A migration is a burn and a mint that name each other, built from whole
@@ -1822,7 +2408,14 @@ mod tests {
         let tx = transfer_refs(&me, &[&state.coins[0]], &stranger.address(), 900, 100, &mut rng)
             .expect("transfer");
         let id = tx.id().expect("id");
-        state.record(PqEvent::pending_send(id, 900, 100, "mwpq1stranger".into(), 0));
+        state.record(PqEvent::pending_send(
+            id,
+            900,
+            100,
+            "mwpq1stranger".into(),
+            vec![state.coins[0].outpoint],
+            0,
+        ));
         assert_eq!(state.pending_out(), 900);
 
         // The block that takes it spends our coin and pays nobody we can open.
@@ -1853,7 +2446,7 @@ mod tests {
         let id = [4u8; 32];
 
         let mut state = PqState::default();
-        state.record(PqEvent::pending_send(id, 10, 1, "mwpq1x".into(), 0));
+        state.record(PqEvent::pending_send(id, 10, 1, "mwpq1x".into(), Vec::new(), 0));
         let mut pending = vec![id];
 
         // Behind the tip and short of the fork: the pool is empty, but the
@@ -1881,7 +2474,14 @@ mod tests {
     fn pq_history_survives_a_reload() {
         let mut data = empty_wallet();
         let mut state = PqState { scanned_height: 87_010, ..PqState::default() };
-        state.record(PqEvent::pending_send([1u8; 32], 250, 7, "mwpq1abc".into(), 1_700));
+        state.record(PqEvent::pending_send(
+            [1u8; 32],
+            250,
+            7,
+            "mwpq1abc".into(),
+            vec![[9u8; 32]],
+            1_700,
+        ));
         state.record(PqEvent::pending_migration([2u8; 32], 100, 1_701));
         state.save(&mut data);
 

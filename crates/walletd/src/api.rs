@@ -95,9 +95,45 @@ pub struct PqBalance {
     /// Legacy value queued for migration that has not been minted yet.
     #[serde(default)]
     pub migrating: u64,
+    /// The most one transaction can pay, fee included: the sum of the two
+    /// largest spendable coins. A LACT+ transaction has two input slots, so a
+    /// balance spread over more coins than that has to be consolidated before a
+    /// larger payment fits.
+    #[serde(default)]
+    pub max_single_send: u64,
     /// Set when the node reports its PQ set out of step with the chain; PQ work
     /// is refused while it is set.
     pub error: Option<String>,
+}
+
+/// What a PQ consolidation round submitted.
+///
+/// Each entry merges two coins into one at `fee = 0`, paying the merged coin to
+/// this wallet's own `mwpq1…` address. A round is at most four transactions —
+/// 381,284 bytes — so it fits one block's PQ budget.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ConsolidationReport {
+    /// The transaction id of each merge, in submission order.
+    pub txs: Vec<[u8; 32]>,
+    /// What the merged coins hold in all.
+    #[serde(default)]
+    pub merged: u64,
+    /// Coins the round spent.
+    #[serde(default)]
+    pub coins_in: usize,
+    /// Coins it will create once the block lands: one per merge.
+    #[serde(default)]
+    pub coins_out: usize,
+    /// Spendable coins left for the next round.
+    #[serde(default)]
+    pub remaining: usize,
+}
+
+impl ConsolidationReport {
+    /// How many merge transactions went out.
+    pub fn txs_count(&self) -> usize {
+        self.txs.len()
+    }
 }
 
 /// What a legacy → PQ migration submitted.
@@ -1840,6 +1876,7 @@ mod tests {
             pending_txs: 1,
             pending_out: 250_000,
             migrating: 75_000,
+            max_single_send: 500_000,
             error: None,
         };
         let json = serde_json::to_string(&view).expect("serialize");

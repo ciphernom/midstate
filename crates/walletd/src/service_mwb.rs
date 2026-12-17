@@ -458,6 +458,13 @@ impl Service {
         if let Some(w) = self.wallet.as_ref() {
             if let Ok(pq) = crate::pq::PqState::load(&w.data) {
                 for e in &pq.events {
+                    // A consolidation is internal: it re-arranges coins the
+                    // wallet already had into fewer coins, so it is not a
+                    // payment and must not appear as one (nor in the received
+                    // and paid sums the history shows).
+                    if e.kind == crate::pq::PqKind::Consolidated {
+                        continue;
+                    }
                     rows.push(crate::api::MwbHistoryView {
                         kind: format!("pq {}", e.kind.as_str()),
                         amount: e.amount,

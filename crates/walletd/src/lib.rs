@@ -85,7 +85,7 @@ pub fn describe_target(address: &str, script_hex: &str) -> Result<String, String
 }
 
 pub use api::{
-    AddressInfo, Balance, CoinView, HistoryView, MinerBackend, MigrationReport, MiningView, NodeInfo, SendProgress, SendStage, SyncStatus, WalletEvent, WalletStatus,
+    AddressInfo, Balance, CoinView, ConsolidationReport, HistoryView, MinerBackend, MigrationReport, MiningView, NodeInfo, SendProgress, SendStage, SyncStatus, WalletEvent, WalletStatus,
 };
 pub use node_host::{start_node, NodeConfig};
 pub use service::{spawn, WalletdHandle};

@@ -113,6 +113,9 @@ enum Cmd {
         resp: oneshot::Sender<Result<[u8; 32]>>,
     },
     PqMigrate(oneshot::Sender<Result<MigrationReport>>),
+    /// Merge this wallet's PQ coins pairwise so a single transaction can spend
+    /// more than two of them.
+    PqConsolidate(oneshot::Sender<Result<ConsolidationReport>>),
     /// Resolve a PQ destination: an `mwpq1…` address, or a `.mds` name checked
     /// against the address text a payer was handed.
     PqResolve {
@@ -413,6 +416,16 @@ impl WalletdHandle {
     /// of every bundle, which is what the PQ pending list then tracks.
     pub async fn pq_migrate(&self) -> Result<MigrationReport> {
         ask!(self, PqMigrate)
+    }
+    /// Merges this wallet's PQ coins pairwise, four merges per round, so a
+    /// balance spread over many coins can be spent by one transaction.
+    ///
+    /// Each merge is a `2-in / 1-out` transfer at `fee = 0` paying the merged
+    /// coin back to this wallet's own `mwpq1…` address. Coins a pending
+    /// transaction already spends are skipped, so a second round cannot build a
+    /// conflicting spend. Resolves with the transaction id of every merge.
+    pub async fn pq_consolidate(&self) -> Result<ConsolidationReport> {
+        ask!(self, PqConsolidate)
     }
     pub async fn coins(&self) -> Result<Vec<CoinView>> {
         ask!(self, Coins)
@@ -1228,6 +1241,9 @@ impl Service {
             }
             Cmd::PqMigrate(resp) => {
                 let _ = resp.send(self.pq_migrate().await);
+            }
+            Cmd::PqConsolidate(resp) => {
+                let _ = resp.send(self.pq_consolidate().await);
             }
             Cmd::PqResolve { to, address, resp } => {
                 let _ = resp.send(self.pq_resolve(&to, &address));
@@ -2150,19 +2166,28 @@ impl Service {
         let view = mwb.lact_view();
         // What the chain still holds is what can be spent; the wallet's list is
         // a cache of what it found, so the answer comes from the set.
-        let confirmed: Vec<_> = state
+        let confirmed: Vec<&crate::pq::PqCoin> = state
             .coins
             .iter()
             .filter(|c| view.utxos.iter().any(|(outpoint, _)| *outpoint == c.outpoint))
-            .map(|c| c.value)
+            .collect();
+        // A coin a pending transaction already spends is still in the set until
+        // a block takes it, but it must not be offered again. `max_single_send`
+        // answers what one transaction can pay, so it counts only the rest.
+        let pinned = state.pinned();
+        let free: Vec<&crate::pq::PqCoin> = confirmed
+            .iter()
+            .copied()
+            .filter(|c| !pinned.contains(&c.outpoint))
             .collect();
         let live_ids: Vec<[u8; 32]> = view.mempool.iter().map(|t| t.id).collect();
         let own: Vec<[u8; 32]> = self.pq_pending.iter().copied().collect();
         let pending = crate::pq::retain_pending(&own, &live_ids);
         Ok(crate::api::PqBalance {
             address: identity.address_text(),
-            confirmed: confirmed.iter().sum(),
+            confirmed: confirmed.iter().map(|c| c.value).sum(),
             coin_count: confirmed.len(),
+            max_single_send: crate::pq::max_single_send(&free),
             scanned_height: state.scanned_height,
             tip: view.tip,
             mempool_txs: view.mempool.len(),
@@ -2173,11 +2198,18 @@ impl Service {
         })
     }
 
-    /// Builds and submits a PQ transfer.
+    /// Builds and submits a PQ transfer, choosing its coins and paying change.
     ///
-    /// The wallet spends every PQ coin it holds: a transfer has two output slots,
-    /// so a payment that is not the whole balance needs its change back in a
-    /// second transaction, and pretending otherwise would silently lose it.
+    /// One transaction, because midwimble's pool admits only spends of confirmed
+    /// outputs: a second transaction spending the first one's change is refused
+    /// until a block takes the first. So the shape is:
+    ///
+    /// - `fee == 0`: up to two coins, the payment and (when they total more than
+    ///   it) a change output back to this wallet's address.
+    /// - `fee > 0`: an exact one- or two-coin match — the fee coin takes the
+    ///   second output slot, so change has no slot of its own.
+    /// - Nothing fits: [`crate::pq::plan`] says which number is too large and
+    ///   points at `pq_consolidate`.
     async fn pq_send(&mut self, to: &str, amount: u64, fee: u64) -> Result<[u8; 32]> {
         // A name is not an address: its records commit to one, they do not carry
         // it. The UI resolves and checks the text first (`pq_resolve`), and this
@@ -2199,32 +2231,19 @@ impl Service {
         if let Some(e) = &view.error {
             bail!("the node's PQ set is out of step with the chain: {e}");
         }
-        let live: Vec<_> = state
-            .coins
-            .iter()
-            .filter(|c| view.utxos.iter().any(|(outpoint, _)| *outpoint == c.outpoint))
-            .collect();
-        if live.is_empty() {
-            bail!("no PQ coins to spend");
-        }
-        let total: u64 = live.iter().map(|c| c.value).sum();
-        let needed = amount
-            .checked_add(fee)
-            .ok_or_else(|| anyhow!("amount plus fee overflows"))?;
-        if total != needed {
-            bail!(
-                "your PQ coins total {total}, and the payment plus fee is {needed}: \
-                 spend the whole balance, or receive the change in a second transfer"
-            );
-        }
+        let pinned = state.pinned();
+        let available = crate::pq::available(&state.coins, &view.utxos, &pinned);
+        let planned = crate::pq::plan(&available, amount, fee)?;
         let to_addr = midwimble::core::lact::stealth::PqAddress::decode(to.trim())
             .map_err(|e| anyhow!("not a PQ address: {e}"))?;
         let mut rng = crate::pq::os_rng();
-        let tx = crate::pq::transfer_refs(&identity, &live, &to_addr, amount, fee, &mut rng)?;
+        let tx = crate::pq::transfer_planned(&identity, &planned, &to_addr, &mut rng)?;
         let id = mwb.submit_lact_tx(tx).await?;
         self.pq_pending.insert(id);
         // The coins it spends are pruned as soon as a block takes it, so the
-        // payment is recorded here or it is lost from the wallet's history.
+        // payment is recorded here or it is lost from the wallet's history. Its
+        // inputs are recorded too: the pool has claimed them, and a second send
+        // must not offer them again.
         if let Some(w) = self.wallet.as_mut() {
             let mut state = crate::pq::PqState::load(&w.data)?;
             state.record(crate::pq::PqEvent::pending_send(
@@ -2232,12 +2251,98 @@ impl Service {
                 amount,
                 fee,
                 to.trim().to_string(),
+                planned.coins.iter().map(|c| c.outpoint).collect(),
                 now_secs(),
             ));
             state.save(&mut w.data);
             w.save()?;
         }
         Ok(id)
+    }
+
+    /// Merges this wallet's PQ coins pairwise so one transaction can spend more
+    /// than two of them.
+    ///
+    /// A LACT+ transaction has two input slots, so a balance spread over 140
+    /// mined coins can pay at most its two largest in one send. Each merge is a
+    /// `2-in / 1-out` transfer at `fee = 0` paying the merged coin to this
+    /// wallet's own address: 95,321 bytes, four per round — 381,284 bytes,
+    /// inside both midwimble's block byte budget and its four-transaction cap.
+    /// The merged coins arrive in the block that takes the round and are
+    /// spendable like any other.
+    ///
+    /// Coins a pending send or merge already spends are skipped, so a second
+    /// round cannot build a transaction the pool would refuse; the same holds
+    /// for a send while a round is in the pool.
+    async fn pq_consolidate(&mut self) -> Result<ConsolidationReport> {
+        let identity = self.pq_identity()?;
+        let w = self.wallet.as_ref().ok_or_else(|| anyhow!("wallet is locked"))?;
+        let state = crate::pq::PqState::load(&w.data)?;
+        let mwb = self
+            .mwb_node
+            .as_ref()
+            .ok_or_else(|| anyhow!("the midwimble node is not running"))?;
+        let view = mwb.lact_view();
+        if let Some(e) = &view.error {
+            bail!("the node's PQ set is out of step with the chain: {e}");
+        }
+        let pinned = state.pinned();
+        let available = crate::pq::available(&state.coins, &view.utxos, &pinned);
+        if available.len() < 2 {
+            bail!(
+                "consolidation needs at least two spendable PQ coins, and you have {}{}",
+                available.len(),
+                if pinned.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " ({} coin(s) are already in a pending transaction and cannot be merged \
+                         again)",
+                        pinned.len()
+                    )
+                }
+            );
+        }
+        let pairs = crate::pq::consolidation_pairs(&available);
+        let mut rng = crate::pq::os_rng();
+        let mut report = ConsolidationReport {
+            remaining: available.len(),
+            ..Default::default()
+        };
+        for pair in &pairs {
+            let merged = pair
+                .iter()
+                .try_fold(0u64, |acc, c| acc.checked_add(c.value))
+                .ok_or_else(|| anyhow!("merged total overflows"))?;
+            let tx = crate::pq::merge(&identity, pair, &mut rng)?;
+            let id = tx
+                .id()
+                .map_err(|e| anyhow!("the merge does not encode: {e}"))?;
+            // One merge at a time: a failure part-way leaves the earlier ones
+            // submitted and recorded, which is what the wallet must report.
+            mwb.submit_lact_tx(tx).await?;
+            self.pq_pending.insert(id);
+            report.txs.push(id);
+            report.merged = report
+                .merged
+                .checked_add(merged)
+                .ok_or_else(|| anyhow!("merged total overflows"))?;
+            report.coins_in += pair.len();
+            report.coins_out += 1;
+            report.remaining = report.remaining.saturating_sub(pair.len());
+            if let Some(w) = self.wallet.as_mut() {
+                let mut state = crate::pq::PqState::load(&w.data)?;
+                state.record(crate::pq::PqEvent::pending_consolidation(
+                    id,
+                    merged,
+                    pair.iter().map(|c| c.outpoint).collect(),
+                    now_secs(),
+                ));
+                state.save(&mut w.data);
+                w.save()?;
+            }
+        }
+        Ok(report)
     }
 
     /// Migrates every spendable legacy coin into this wallet's PQ address.
