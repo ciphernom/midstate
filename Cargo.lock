@@ -4239,8 +4239,8 @@ dependencies = [
 
 [[package]]
 name = "midwimble"
-version = "2.2.0"
-source = "git+https://github.com/MidstateLabs/midwimble?tag=v2.2.0#5e4f3be511d8530c730b5aca965125d58825a963"
+version = "2.2.1"
+source = "git+https://github.com/MidstateLabs/midwimble?tag=v2.2.1#80301b91f823a013ee726f00e0e884285914c2ce"
 dependencies = [
  "anyhow",
  "argon2",
