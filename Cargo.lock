@@ -2599,7 +2599,7 @@ dependencies = [
  "log",
  "presser",
  "thiserror 2.0.21",
- "windows 0.62.2",
+ "windows 0.58.0",
 ]
 
 [[package]]
@@ -4239,8 +4239,8 @@ dependencies = [
 
 [[package]]
 name = "midwimble"
-version = "2.2.3"
-source = "git+https://github.com/MidstateLabs/midwimble?tag=v2.2.3#51d2220204d6dfff5a0cf8fbe6393b7a9fa35e74"
+version = "2.2.4"
+source = "git+https://github.com/MidstateLabs/midwimble?tag=v2.2.4#1ea903109e657a5bee0c87a136bc84a0af84eac7"
 dependencies = [
  "anyhow",
  "argon2",
